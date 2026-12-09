@@ -1,16 +1,29 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from math import isfinite
+from os import getenv
 from typing import Annotated
 
 from fastapi import Body, FastAPI, HTTPException, Request
 from pydantic import BaseModel
 
-from .worker import InferenceWorker
+from .worker import DEFAULT_STARTUP_TIMEOUT_SECONDS, InferenceWorker
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    worker = InferenceWorker()
+    setting = "INFERENCE_WORKER_STARTUP_TIMEOUT_SECONDS"
+    error_message = f"{setting} must be a finite positive number"
+    try:
+        startup_timeout_seconds = float(
+            getenv(setting, str(DEFAULT_STARTUP_TIMEOUT_SECONDS))
+        )
+    except ValueError as error:
+        raise ValueError(error_message) from error
+    if not isfinite(startup_timeout_seconds) or startup_timeout_seconds <= 0:
+        raise ValueError(error_message)
+
+    worker = InferenceWorker(startup_timeout_seconds=startup_timeout_seconds)
     app.state.worker = worker
     try:
         yield

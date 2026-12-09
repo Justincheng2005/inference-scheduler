@@ -16,6 +16,9 @@ python -m uvicorn scheduler_service.api:app
 
 The first startup downloads the pretrained weights into the Torch cache and
 waits for the worker to load them. Set `TORCH_HOME` to use a different cache.
+The worker has 300 seconds to download and load the weights. For a slower
+connection, set `INFERENCE_WORKER_STARTUP_TIMEOUT_SECONDS` to a larger finite
+positive number before starting the service.
 
 To classify an image, send the encoded file as the request body.
 

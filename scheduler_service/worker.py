@@ -4,6 +4,10 @@ from multiprocessing.connection import Connection
 from threading import Lock
 
 
+DEFAULT_STARTUP_TIMEOUT_SECONDS = 300
+_READY = b"ready"
+
+
 def _serve(connection: Connection) -> None:
     # Load PyTorch and the model only in the child process.
     import torch
@@ -16,7 +20,7 @@ def _serve(connection: Connection) -> None:
         model = resnet18(weights=weights).to("cpu").eval()
         preprocess = weights.transforms()
         labels = weights.meta["categories"]
-        connection.send_bytes(b"")  # Signal readiness before receiving requests.
+        connection.send_bytes(_READY)
 
         while True:
             try:
@@ -38,7 +42,9 @@ def _serve(connection: Connection) -> None:
 
 
 class InferenceWorker:
-    def __init__(self) -> None:
+    def __init__(
+        self, *, startup_timeout_seconds: float = DEFAULT_STARTUP_TIMEOUT_SECONDS
+    ) -> None:
         context = get_context("spawn")
         self._connection, child_connection = context.Pipe()
         self._process = context.Process(target=_serve, args=(child_connection,))
@@ -53,9 +59,12 @@ class InferenceWorker:
             child_connection.close()
 
         try:
-            if not self._connection.poll(120):
-                raise RuntimeError("Inference worker did not start within 120 seconds")
-            self._connection.recv_bytes()
+            if not self._connection.poll(startup_timeout_seconds):
+                raise RuntimeError(
+                    f"Inference worker did not start within {startup_timeout_seconds:g} seconds"
+                )
+            if self._connection.recv_bytes() != _READY:
+                raise RuntimeError("Inference worker sent an invalid readiness message")
         except BaseException:
             self.close()
             raise

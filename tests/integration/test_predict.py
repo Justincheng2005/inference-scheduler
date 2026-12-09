@@ -1,10 +1,12 @@
 from io import BytesIO
 from multiprocessing import active_children
+from multiprocessing.connection import Connection
 
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 
+from scheduler_service import worker as worker_module
 from scheduler_service.api import app
 
 
@@ -54,3 +56,43 @@ def test_predict_returns_service_unavailable_after_worker_exit(png_image: bytes)
 
     assert response.status_code == 503
     assert response.json() == {"detail": "Inference worker unavailable"}
+
+
+@pytest.mark.parametrize("value", ["invalid", "nan", "inf", "0", "-1"])
+def test_startup_rejects_invalid_worker_timeout(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("INFERENCE_WORKER_STARTUP_TIMEOUT_SECONDS", value)
+
+    with pytest.raises(ValueError, match="INFERENCE_WORKER_STARTUP_TIMEOUT_SECONDS"):
+        with TestClient(app):
+            pytest.fail("Startup accepted an invalid worker timeout")
+
+
+def _worker_without_readiness_message(connection: Connection) -> None:
+    with connection:
+        connection.poll(2)
+
+
+def test_startup_uses_configured_worker_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("INFERENCE_WORKER_STARTUP_TIMEOUT_SECONDS", "0.01")
+    monkeypatch.setattr(worker_module, "_serve", _worker_without_readiness_message)
+
+    with pytest.raises(RuntimeError, match=r"did not start within 0\.01 seconds"):
+        with TestClient(app):
+            pytest.fail("Startup completed without a readiness message")
+
+
+def _worker_sending_empty_message(connection: Connection) -> None:
+    with connection:
+        connection.send_bytes(b"")
+
+
+def test_startup_rejects_invalid_readiness_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(worker_module, "_serve", _worker_sending_empty_message)
+
+    with pytest.raises(RuntimeError, match="invalid readiness message"):
+        with TestClient(app):
+            pytest.fail("Startup accepted an empty readiness message")
