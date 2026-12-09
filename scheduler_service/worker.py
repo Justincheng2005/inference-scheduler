@@ -1,0 +1,75 @@
+from io import BytesIO
+from multiprocessing import get_context
+from multiprocessing.connection import Connection
+from threading import Lock
+
+
+def _serve(connection: Connection) -> None:
+    # Load PyTorch and the model only in the child process.
+    import torch
+    from PIL import Image
+    from torchvision.models import ResNet18_Weights, resnet18  # type: ignore[import-untyped]
+
+    with connection:
+        torch.set_num_threads(1)
+        weights = ResNet18_Weights.IMAGENET1K_V1
+        model = resnet18(weights=weights).to("cpu").eval()
+        preprocess = weights.transforms()
+        labels = weights.meta["categories"]
+        connection.send_bytes(b"")  # Signal readiness before receiving requests.
+
+        while True:
+            try:
+                encoded_image = connection.recv_bytes()
+            except EOFError:
+                return
+
+            try:
+                with Image.open(BytesIO(encoded_image)) as image:
+                    inputs = preprocess(image.convert("RGB")).unsqueeze(0)
+            except (OSError, ValueError, Image.DecompressionBombError):
+                connection.send_bytes(b"")  # A request with no prediction.
+                continue
+
+            with torch.inference_mode():
+                index = int(model(inputs)[0].argmax().item())
+            connection.send_bytes(labels[index].encode("utf-8"))
+
+
+class InferenceWorker:
+    def __init__(self) -> None:
+        context = get_context("spawn")
+        self._connection, child_connection = context.Pipe()
+        self._process = context.Process(target=_serve, args=(child_connection,))
+        self._request_lock = Lock()
+
+        try:
+            self._process.start()
+        except BaseException:
+            self._connection.close()
+            raise
+        finally:
+            child_connection.close()
+
+        try:
+            if not self._connection.poll(120):
+                raise RuntimeError("Inference worker did not start within 120 seconds")
+            self._connection.recv_bytes()
+        except BaseException:
+            self.close()
+            raise
+
+    def predict(self, image: bytes) -> str | None:
+        # Keep each response paired with its caller on the shared pipe.
+        with self._request_lock:
+            self._connection.send_bytes(image)
+            response = self._connection.recv_bytes()
+        return response.decode("utf-8") if response else None
+
+    def close(self) -> None:
+        self._connection.close()
+        self._process.join(timeout=5)
+        if self._process.is_alive():
+            self._process.kill()
+            self._process.join()
+        self._process.close()
