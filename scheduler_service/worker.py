@@ -26,11 +26,12 @@ def _serve(connection: Connection) -> None:
 
             try:
                 with Image.open(BytesIO(encoded_image)) as image:
-                    inputs = preprocess(image.convert("RGB")).unsqueeze(0)
+                    rgb_image = image.convert("RGB")
             except (OSError, ValueError, Image.DecompressionBombError):
                 connection.send_bytes(b"")  # A request with no prediction.
                 continue
 
+            inputs = preprocess(rgb_image).unsqueeze(0)
             with torch.inference_mode():
                 index = int(model(inputs)[0].argmax().item())
             connection.send_bytes(labels[index].encode("utf-8"))
