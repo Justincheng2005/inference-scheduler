@@ -1,0 +1,1 @@
+"""Serve image classification requests."""
