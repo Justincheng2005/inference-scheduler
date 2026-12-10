@@ -53,11 +53,51 @@ The response is a JSON object with one `label` field. Readable images in a batch
 share a single model forward pass. An unreadable image returns HTTP 422 while
 the other requests in its batch receive their predictions.
 
+## Replay CIFAR-10 traffic
+
+Start the service with the default two workers and individual inference as shown
+above. From another terminal, install the benchmark extra and run a short smoke
+replay.
+
+```sh
+python -m pip install -e '.[benchmark]'
+python -m benchmarks.cli --data-dir /tmp/inference-cifar10 --download \
+  --seed 41 --rate 10 --duration-seconds 3 > replay.json
+```
+
+`--download` fetches CIFAR-10 on the first run. The client precomputes arrivals
+and shuffled CIFAR-10 test image indices and encodes the selected images before
+replay. Reuse the same seed and workload arguments to compare scheduling
+policies. The default workload uses steady Poisson arrivals. For bursty traffic,
+pass `--burst ON_SECONDS OFF_SECONDS` and use a duration spanning whole cycles
+so `--rate` is the mean offered rate across the measurement window.
+
+The JSON report includes scheduled offsets and actual dispatch offsets at the
+HTTP client, plus the outcome and status for each request. The client dispatches
+requests independently of response completion. A send is missed if the client
+reaches it after the measurement window or after the optional
+`--send-tolerance-seconds` threshold. When the tolerance is omitted, all sends
+within the window are attempted and their actual offsets are still recorded.
+
+Throughput counts successful responses received within the window, divided by
+its duration. The client waits for in-flight outcomes after the window, bounded
+by `--request-timeout-seconds` per request. Mean and nearest-rank p95 latency
+include all successful sends, including responses received during that drain.
+The failure breakdown distinguishes full-queue rejections from other HTTP 503
+responses, server timeouts (HTTP 504), client timeouts, other HTTP errors, and
+transport errors. Missed sends have their own count.
+
+Two local smoke replays using the example settings produced identical schedules
+of 32 sends. Each received 32 successful responses, 31 within the measurement
+window (10.33/s), with zero failures and missed sends. Mean latency was 29.5 ms
+and 22.1 ms, and p95 was 51.8 ms and 30.1 ms. The benchmark pilot will set the
+final traffic rates and send tolerance.
+
 ## Verify
 
 ```sh
 python -m pip install -e '.[test]'
-python -m mypy scheduler_service tests
+python -m mypy scheduler_service benchmarks tests
 python -m pytest
 ```
 
