@@ -8,7 +8,8 @@ from pathlib import Path
 
 import httpx2
 
-from .replay import Burst, ReplayReport, plan_sends, replay
+from .monitor import TrialSample, invalid_reasons, monitor_trial
+from .replay import Burst, ReplayReport, ScheduledSend, plan_sends, replay, send_is_late
 
 
 def positive_number(value: str) -> float:
@@ -25,17 +26,27 @@ def send_tolerance(value: str) -> float:
     return number
 
 
-async def run(args: argparse.Namespace) -> ReplayReport:
+async def run(args: argparse.Namespace) -> tuple[ReplayReport | None, list[TrialSample]]:
     from torchvision.datasets import CIFAR10  # type: ignore[import-untyped]
 
     dataset = CIFAR10(args.data_dir, train=False, download=args.download)
-    schedule = plan_sends(
+    burst = Burst(*args.burst) if args.burst is not None else None
+    measurement = plan_sends(
         rate=args.rate,
         duration_seconds=args.duration_seconds,
         seed=args.seed,
         image_count=len(dataset),
-        burst=(Burst(on_seconds=args.burst[0], off_seconds=args.burst[1])
-               if args.burst is not None else None),
+        burst=burst,
+    )
+    warmup: tuple[ScheduledSend, ...] = ()
+    if args.warmup_seconds:
+        warmup = plan_sends(
+            rate=args.rate, duration_seconds=args.warmup_seconds,
+            seed=~args.seed, image_count=len(dataset), burst=burst,
+        )
+    schedule = warmup + tuple(
+        ScheduledSend(send.scheduled_at_seconds + args.warmup_seconds, send.image_index)
+        for send in measurement
     )
 
     images = {}
@@ -50,15 +61,29 @@ async def run(args: argparse.Namespace) -> ReplayReport:
         timeout=None,
         trust_env=False,
     ) as client:
-        return await replay(
-            client,
-            args.endpoint,
-            schedule,
-            images,
-            duration_seconds=args.duration_seconds,
-            request_timeout_seconds=args.request_timeout_seconds,
-            send_tolerance_seconds=args.send_tolerance_seconds,
-        )
+        async def run_replay() -> ReplayReport:
+            return await replay(
+                client,
+                args.endpoint,
+                schedule,
+                images,
+                duration_seconds=args.duration_seconds,
+                request_timeout_seconds=args.request_timeout_seconds,
+                send_tolerance_seconds=args.send_tolerance_seconds,
+                warmup_seconds=args.warmup_seconds,
+                drain_seconds=args.drain_seconds,
+                measure_transport=args.benchmark_status,
+            )
+
+        samples: list[TrialSample] = []
+        if args.benchmark_status:
+            report = await monitor_trial(
+                client, args.endpoint, run_replay, samples, args.sample_processes,
+                args.invalid_service_id,
+            )
+        else:
+            report = await run_replay()
+        return report, samples
 
 
 def main() -> None:
@@ -74,6 +99,8 @@ def main() -> None:
         help="Mean offered requests per second across a full workload cycle",
     )
     parser.add_argument("--duration-seconds", type=positive_number, required=True)
+    parser.add_argument("--warmup-seconds", type=positive_number, default=0)
+    parser.add_argument("--drain-seconds", type=positive_number)
     parser.add_argument(
         "--burst", nargs=2, type=positive_number, metavar=("ON_SECONDS", "OFF_SECONDS"),
         help="Alternate active and quiet intervals instead of steady demand",
@@ -83,16 +110,50 @@ def main() -> None:
         "--send-tolerance-seconds", type=send_tolerance,
         help="Skip sends that are later than this tolerance",
     )
+    parser.add_argument("--benchmark-status", action="store_true")
+    parser.add_argument("--sample-processes", action="store_true")
+    parser.add_argument("--invalid-service-id", help="Require a restart of this invalid service")
     args = parser.parse_args()
 
     endpoint = httpx2.URL(args.endpoint)
     if endpoint.scheme not in ("http", "https") or not endpoint.host:
         parser.error("--endpoint must be an absolute HTTP or HTTPS URL")
+    if args.sample_processes or args.invalid_service_id:
+        args.benchmark_status = True
 
-    report = asyncio.run(run(args))
+    report, samples = asyncio.run(run(args))
     config = {key: value for key, value in vars(args).items()
               if key not in {"data_dir", "download"}}
-    print(json.dumps({"config": config, **asdict(report)}, indent=2, allow_nan=False))
+    reasons = invalid_reasons(samples, args.invalid_service_id)
+    if args.benchmark_status and report is not None:
+        warmup_missed = sum(send.outcome == "missed" for send in report.warmup_sends)
+        if warmup_missed or report.missed:
+            reasons.append(
+                f"Missed sends: {warmup_missed} during warmup, {report.missed} during measurement"
+            )
+        late_writes = 0
+        missing_writes = 0
+        measurement_end = args.warmup_seconds + args.duration_seconds
+        for send in [*report.warmup_sends, *report.sends]:
+            if send.outcome == "missed":
+                continue
+            if send.sent_at_seconds is None or send.body_written_at_seconds is None:
+                missing_writes += 1
+                continue
+            if send_is_late(
+                send.scheduled_at_seconds, send.body_written_at_seconds,
+                warmup_end=args.warmup_seconds, measurement_end=measurement_end,
+                tolerance=args.send_tolerance_seconds,
+            ):
+                late_writes += 1
+        if late_writes or missing_writes:
+            reasons.append(f"Unverified sends: {late_writes} late writes, {missing_writes} missing writes")
+    print(json.dumps({
+        "config": config, **(asdict(report) if report else {}),
+        "samples": [asdict(sample) for sample in samples], "invalid_reasons": reasons,
+    }, indent=2, allow_nan=False))
+    if reasons:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

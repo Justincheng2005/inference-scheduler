@@ -4,11 +4,38 @@ import pytest
 
 from scheduler_service import scheduler as scheduler_module
 from scheduler_service.scheduler import (
+    Batch,
+    BatchExecution,
     InferenceScheduler,
+    PredictionTimings,
     QueueFullError,
     RequestDeadlineExceeded,
 )
 from tests.controlled_worker import ControlledWorker
+
+
+def test_fixed_batch_only_uses_timed_worker_when_timings_are_requested() -> None:
+    class TimingWorker(ControlledWorker):
+        warmup_execution_seconds: dict[int, float] = {}
+
+        def predict_timed_batch(self, batch: Batch) -> BatchExecution:
+            return BatchExecution({request_id: "timed" for request_id, _ in batch}, 0.01)
+
+    async def run() -> None:
+        scheduler = InferenceScheduler(
+            [TimingWorker()], queue_capacity=1, request_timeout_seconds=1
+        )
+        try:
+            assert await scheduler.predict(b"untimed") == "untimed"
+
+            timings = PredictionTimings()
+            assert await scheduler.predict(b"image", timings=timings) == "timed"
+            assert timings.queue_seconds is not None
+            assert timings.worker_seconds == 0.01
+        finally:
+            scheduler.close()
+
+    asyncio.run(run())
 
 
 def test_fixed_batch_dispatches_at_size_cap_before_timeout(

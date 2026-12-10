@@ -69,6 +69,7 @@ class Settings:
     max_batch_size: int = DEFAULT_MAX_BATCH_SIZE
     batching_timeout_seconds: float = DEFAULT_BATCHING_TIMEOUT_SECONDS
     adaptive: AdaptiveSettings | None = None
+    benchmark_enabled: bool = False
 
     @classmethod
     def from_environment(cls) -> "Settings":
@@ -100,6 +101,7 @@ class Settings:
                 "INFERENCE_BATCH_TIMEOUT_SECONDS", DEFAULT_BATCHING_TIMEOUT_SECONDS
             ),
             adaptive=adaptive,
+            benchmark_enabled=getenv("INFERENCE_BENCHMARK") == "1",
         )
 
 

@@ -42,8 +42,8 @@ oldest request reaches the batching timeout. Adaptive batching considers the nex
 size among 1, 2, 4, and 8 within the cap. It waits only when estimated execution
 per image improves and the estimated fill and execution fit the oldest request's
 remaining budget after the reserve. Workers warm up each size through the cap to
-seed estimates for partial batches too. The pilot will choose final settings for
-both batching policies.
+seed estimates for partial batches too. Use the [benchmark protocol](docs/benchmark-protocol.md)
+for the settings used in policy comparisons.
 
 If all workers are busy, the next available worker takes an eligible batch.
 A full queue returns HTTP 503. A
@@ -101,8 +101,35 @@ transport errors. Missed sends have their own count.
 Two local smoke replays using the example settings produced identical schedules
 of 32 sends. Each received 32 successful responses, 31 within the measurement
 window (10.33/s), with zero failures and missed sends. Mean latency was 29.5 ms
-and 22.1 ms, and p95 was 51.8 ms and 30.1 ms. The benchmark pilot will set the
-final traffic rates and send tolerance.
+and 22.1 ms, and p95 was 51.8 ms and 30.1 ms.
+
+## Run a benchmark trial
+
+Use the [benchmark protocol](docs/benchmark-protocol.md) for the frozen matrix,
+trial commands, and pilot results. Start the service with
+`INFERENCE_BENCHMARK=1` to enable `Server-Timing` on successful predictions and
+the trial status endpoint. Replay with `--warmup-seconds` and `--drain-seconds`
+to use fixed windows. Use `--sample-processes` for API and worker CPU and
+memory samples, and `--benchmark-status` for queue depth and worker health.
+
+The report keeps warmup records separate. Measurement throughput counts every
+successful response received during measurement, including responses to warmup
+requests. Latency and failure rates use requests scheduled during measurement,
+including outcomes resolved in drain. The drain summary includes all requests
+that were still outstanding when measurement ended. Requests still pending at
+the drain cutoff are classified as `drain_timeout`.
+
+Monitored trials record when the request headers and full image body finish
+writing. Send tolerance is checked against the body write. Latency starts at
+the header write so it includes the upload. Scheduled, attempted, and transport
+offsets share the trial-start clock. Use the attempted offset to diagnose a
+missed send.
+
+Keep the JSON and service log if a worker exits. A monitored replay reports
+the diagnostic, exits with status 1, and refuses to send new traffic to the
+failed worker pool. Restart the service before the next trial. Pass the
+previous report's `service_id` as `--invalid-service-id` to verify that the
+next trial uses a fresh instance.
 
 ## Verify
 

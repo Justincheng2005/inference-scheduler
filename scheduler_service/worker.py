@@ -124,6 +124,11 @@ class InferenceWorker:
     def predict_batch(self, batch: Batch) -> BatchResults:
         return self.predict_timed_batch(batch).results
 
+    @property
+    def pid(self) -> int:
+        assert self._process.pid is not None
+        return self._process.pid
+
     def predict_timed_batch(self, batch: Batch) -> BatchExecution:
         # Keep each batch and its results paired on this worker's pipe.
         execution: BatchExecution
