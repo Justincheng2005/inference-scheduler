@@ -1,32 +1,14 @@
 import asyncio
-from threading import Event
 
 import pytest
 
+from scheduler_service import scheduler as scheduler_module
 from scheduler_service.scheduler import (
     InferenceScheduler,
     QueueFullError,
     RequestDeadlineExceeded,
 )
-
-
-class ControlledWorker:
-    def __init__(self, *, blocked_image: bytes | None = None) -> None:
-        self.blocked_image = blocked_image
-        self.started = Event()
-        self.release = Event()
-        self.seen: list[bytes] = []
-
-    def predict(self, request_id: int, image: bytes) -> tuple[int, str | None]:
-        self.seen.append(image)
-        if image == self.blocked_image:
-            self.started.set()
-            if not self.release.wait(timeout=2):
-                raise TimeoutError("test worker was not released")
-        return request_id, image.decode("ascii")
-
-    def close(self) -> None:
-        self.release.set()
+from tests.controlled_worker import ControlledWorker
 
 
 def test_concurrent_requests_keep_their_results_when_workers_finish_out_of_order() -> None:
@@ -46,6 +28,39 @@ def test_concurrent_requests_keep_their_results_when_workers_finish_out_of_order
             assert await slow == "slow"
         finally:
             slow_worker.release.set()
+            scheduler.close()
+
+    asyncio.run(run())
+
+
+def test_expired_queue_entry_frees_capacity_before_timeout_callback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 100.0
+    monkeypatch.setattr(scheduler_module, "monotonic", lambda: now)
+
+    async def run() -> None:
+        nonlocal now
+        worker = ControlledWorker(blocked_image=b"active")
+        scheduler = InferenceScheduler(
+            [worker], queue_capacity=1, request_timeout_seconds=10
+        )
+        try:
+            active = asyncio.create_task(scheduler.predict(b"active"))
+            assert await asyncio.to_thread(worker.started.wait, 1)
+            expired = asyncio.create_task(scheduler.predict(b"expired"))
+            await asyncio.sleep(0)
+
+            now += 11
+            fresh = asyncio.create_task(scheduler.predict(b"fresh"))
+            with pytest.raises(RequestDeadlineExceeded):
+                await asyncio.wait_for(expired, timeout=1)
+            worker.release.set()
+            assert await fresh == "fresh"
+            with pytest.raises(RequestDeadlineExceeded):
+                await active
+            assert worker.seen == [b"active", b"fresh"]
+        finally:
             scheduler.close()
 
     asyncio.run(run())
@@ -77,24 +92,36 @@ def test_full_waiting_queue_rejects_new_request_without_affecting_accepted_work(
     asyncio.run(run())
 
 
-def test_deadline_removes_expired_queued_request_before_worker_dispatch() -> None:
+def test_worker_skips_expired_queue_entries_before_timeout_callback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 100.0
+    monkeypatch.setattr(scheduler_module, "monotonic", lambda: now)
+
     async def run() -> None:
+        nonlocal now
         worker = ControlledWorker(blocked_image=b"active")
         scheduler = InferenceScheduler(
-            [worker], queue_capacity=2, request_timeout_seconds=0.05
+            [worker], queue_capacity=2, request_timeout_seconds=10
         )
         try:
             active = asyncio.create_task(scheduler.predict(b"active"))
             assert await asyncio.to_thread(worker.started.wait, 1)
             expired = asyncio.create_task(scheduler.predict(b"expired"))
+            await asyncio.sleep(0)
+
+            now += 5
+            fresh = asyncio.create_task(scheduler.predict(b"fresh"))
+            await asyncio.sleep(0)
+
+            now += 6
+            worker.release.set()
+            assert await fresh == "fresh"
+            assert worker.seen == [b"active", b"fresh"]
             with pytest.raises(RequestDeadlineExceeded):
                 await active
             with pytest.raises(RequestDeadlineExceeded):
                 await expired
-
-            worker.release.set()
-            await asyncio.sleep(0.01)
-            assert worker.seen == [b"active"]
         finally:
             worker.release.set()
             scheduler.close()

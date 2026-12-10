@@ -1,38 +1,15 @@
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
-from time import sleep
 
+import pytest
 from fastapi.testclient import TestClient
 
 from scheduler_service.api import create_app
+from tests.controlled_worker import ControlledWorker
 
 
-class ControlledWorker:
-    def __init__(
-        self,
-        *,
-        blocked_image: bytes | None = None,
-        failure_message: str | None = None,
-    ) -> None:
-        self.blocked_image = blocked_image
-        self.failure_message = failure_message
-        self.started = Event()
-        self.release = Event()
-
-    def predict(self, request_id: int, image: bytes) -> tuple[int, str | None]:
-        if self.failure_message is not None:
-            raise OSError(self.failure_message)
-        if image == self.blocked_image:
-            self.started.set()
-            if not self.release.wait(timeout=3):
-                raise TimeoutError("test worker was not released")
-        return request_id, image.decode("ascii")
-
-    def close(self) -> None:
-        self.release.set()
-
-
-def test_full_waiting_queue_returns_service_unavailable(monkeypatch) -> None:
+def test_full_waiting_queue_returns_service_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv("INFERENCE_WORKER_COUNT", "1")
     monkeypatch.setenv("INFERENCE_QUEUE_CAPACITY", "1")
     monkeypatch.setenv("INFERENCE_REQUEST_TIMEOUT_SECONDS", "2")
@@ -41,21 +18,24 @@ def test_full_waiting_queue_returns_service_unavailable(monkeypatch) -> None:
 
     with TestClient(app) as client, ThreadPoolExecutor(max_workers=2) as callers:
         active = callers.submit(client.post, "/predict", content=b"active")
-        assert worker.started.wait(timeout=1)
-        queued = callers.submit(client.post, "/predict", content=b"queued")
-        sleep(0.05)
+        try:
+            assert worker.started.wait(timeout=1)
+            queued = callers.submit(client.post, "/predict", content=b"queued")
+            scheduler = app.state.scheduler
+            with scheduler._condition:
+                assert scheduler._condition.wait_for(lambda: len(scheduler._queue) == 1, 1)
 
-        rejected = client.post("/predict", content=b"rejected")
-        assert rejected.status_code == 503
-        assert rejected.json() == {"detail": "Inference queue is full"}
-
-        worker.release.set()
+            rejected = client.post("/predict", content=b"rejected")
+            assert rejected.status_code == 503
+            assert rejected.json() == {"detail": "Inference queue is full"}
+        finally:
+            worker.release.set()
         assert active.result(timeout=1).json() == {"label": "active"}
         assert queued.result(timeout=1).json() == {"label": "queued"}
 
 
 def test_request_deadline_returns_gateway_timeout_and_late_result_is_discarded(
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("INFERENCE_WORKER_COUNT", "1")
     monkeypatch.setenv("INFERENCE_QUEUE_CAPACITY", "1")
@@ -75,7 +55,7 @@ def test_request_deadline_returns_gateway_timeout_and_late_result_is_discarded(
     assert following.json() == {"label": "following"}
 
 
-def test_worker_exit_returns_503_with_diagnostic(monkeypatch) -> None:
+def test_worker_exit_returns_503_with_diagnostic(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("INFERENCE_WORKER_COUNT", "1")
     worker = ControlledWorker(failure_message="pipe closed by worker 0")
     app = create_app(worker_factory=lambda **_: worker)

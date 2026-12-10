@@ -6,6 +6,7 @@ from os import getenv
 DEFAULT_WORKER_COUNT = 2
 DEFAULT_QUEUE_CAPACITY = 100
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 30.0
+DEFAULT_STARTUP_TIMEOUT_SECONDS = 300.0
 
 
 @dataclass(frozen=True)
@@ -13,7 +14,7 @@ class Settings:
     worker_count: int = DEFAULT_WORKER_COUNT
     queue_capacity: int = DEFAULT_QUEUE_CAPACITY
     request_timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS
-    worker_startup_timeout_seconds: float = 300.0
+    worker_startup_timeout_seconds: float = DEFAULT_STARTUP_TIMEOUT_SECONDS
 
     @classmethod
     def from_environment(cls) -> "Settings":
@@ -27,7 +28,8 @@ class Settings:
                 DEFAULT_REQUEST_TIMEOUT_SECONDS,
             ),
             worker_startup_timeout_seconds=_positive_number(
-                "INFERENCE_WORKER_STARTUP_TIMEOUT_SECONDS", 300.0
+                "INFERENCE_WORKER_STARTUP_TIMEOUT_SECONDS",
+                DEFAULT_STARTUP_TIMEOUT_SECONDS,
             ),
         )
 

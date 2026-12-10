@@ -3,8 +3,8 @@ from multiprocessing import get_context
 from multiprocessing.connection import Connection
 from threading import Lock
 
+from .config import DEFAULT_STARTUP_TIMEOUT_SECONDS
 
-DEFAULT_STARTUP_TIMEOUT_SECONDS = 300
 _READY = b"ready"
 
 
@@ -79,11 +79,13 @@ class InferenceWorker:
             raise RuntimeError(
                 f"Inference worker process {self._process.pid} closed its pipe"
             ) from error
-        if response_id != request_id:
-            raise RuntimeError(
-                f"Inference worker returned request {response_id} for request {request_id}"
-            )
         return response_id, label
+
+    def exit_diagnostic(self) -> str | None:
+        exitcode = self._process.exitcode
+        if exitcode is None:
+            return None
+        return f"process {self._process.pid} exited with exit code {exitcode}"
 
     def close(self) -> None:
         self._connection.close()

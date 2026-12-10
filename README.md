@@ -34,7 +34,8 @@ shared FIFO queue when all workers are busy. A full queue returns HTTP 503. A
 request that reaches its deadline returns HTTP 504; queued expired requests are
 removed, and results from already dispatched expired requests are discarded.
 If a worker exits unexpectedly, its active request returns HTTP 503 with a
-diagnostic; other live workers continue serving the queue.
+diagnostic. The service logs unexpected exits even when the worker is idle.
+Other live workers continue serving the queue.
 
 To classify an image, send the encoded file as the request body.
 

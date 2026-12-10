@@ -5,11 +5,14 @@ from dataclasses import dataclass
 from itertools import count
 from logging import getLogger
 from threading import Condition, Thread
+from time import monotonic
 from typing import Protocol
 
 
 class Worker(Protocol):
     def predict(self, request_id: int, image: bytes) -> tuple[int, str | None]: ...
+
+    def exit_diagnostic(self) -> str | None: ...
 
     def close(self) -> None: ...
 
@@ -27,12 +30,14 @@ class WorkerUnavailable(Exception):
 
 
 logger = getLogger(__name__)
+_IDLE_EXIT_CHECK_SECONDS = 0.1
 
 
 @dataclass(frozen=True)
 class _Request:
     request_id: int
     image: bytes
+    deadline: float
 
 
 @dataclass
@@ -90,16 +95,19 @@ class InferenceScheduler:
     async def predict(self, image: bytes) -> str | None:
         loop = asyncio.get_running_loop()
         future: asyncio.Future[str | None] = loop.create_future()
-        request = _Request(next(self._request_ids), image)
-
         with self._condition:
             if self._closing or not any(slot.alive for slot in self._slots):
                 raise WorkerUnavailable("Inference worker pool unavailable")
+            now = monotonic()
+            self._discard_expired_queued_requests(now)
             idle_slot = next(
                 (slot for slot in self._slots if slot.alive and not slot.busy), None
             )
             if idle_slot is None and len(self._queue) >= self._queue_capacity:
                 raise QueueFullError("Inference queue is full")
+            request = _Request(
+                next(self._request_ids), image, now + self._request_timeout_seconds
+            )
             self._pending[request.request_id] = _PendingResponse(loop, future)
             if idle_slot is None:
                 self._queue.append(request)
@@ -110,7 +118,7 @@ class InferenceScheduler:
 
         try:
             return await asyncio.wait_for(
-                asyncio.shield(future), timeout=self._request_timeout_seconds
+                future, timeout=request.deadline - monotonic()
             )
         except TimeoutError as error:
             self._expire(request.request_id)
@@ -135,13 +143,32 @@ class InferenceScheduler:
         while True:
             with self._condition:
                 while slot.request is None and not self._closing:
-                    self._condition.wait()
+                    diagnostic = slot.worker.exit_diagnostic()
+                    if diagnostic is not None:
+                        logger.error(
+                            "Inference worker %s exited unexpectedly: %s",
+                            slot.index,
+                            diagnostic,
+                        )
+                        self._worker_failed(slot)
+                        return
+                    self._condition.wait_for(
+                        lambda: slot.request is not None or self._closing,
+                        timeout=_IDLE_EXIT_CHECK_SECONDS,
+                    )
                 if self._closing:
                     return
                 request = slot.request
+                assert request is not None
                 slot.request = None
+                if (
+                    request.request_id not in self._pending
+                    or request.deadline <= monotonic()
+                ):
+                    self._finish(request)
+                    self._assign_next_request(slot)
+                    continue
 
-            assert request is not None
             try:
                 response_id, label = slot.worker.predict(request.request_id, request.image)
                 if response_id != request.request_id:
@@ -150,51 +177,52 @@ class InferenceScheduler:
                     )
             except Exception as error:
                 diagnostic = f"Inference worker {slot.index} exited unexpectedly: {error}"
-                logger.exception(diagnostic)
-                self._finish(request.request_id, error=WorkerUnavailable(diagnostic))
-                self._worker_failed(slot)
+                with self._condition:
+                    if self._closing:
+                        return
+                    logger.exception(diagnostic)
+                    self._finish(request, error=WorkerUnavailable(diagnostic))
+                    self._worker_failed(slot)
                 return
 
-            self._finish(request.request_id, label=label)
             with self._condition:
-                slot.busy = False
                 if self._closing:
                     return
-                if self._queue:
-                    slot.request = self._queue.popleft()
-                    slot.busy = True
-                self._condition.notify_all()
+                self._finish(request, label=label)
+                self._assign_next_request(slot)
+
+    def _assign_next_request(self, slot: _WorkerSlot) -> None:
+        self._discard_expired_queued_requests(monotonic())
+        slot.request = self._queue.popleft() if self._queue else None
+        slot.busy = slot.request is not None
+
+    def _discard_expired_queued_requests(self, now: float) -> None:
+        # A shared timeout makes FIFO order the same as deadline order.
+        while self._queue and self._queue[0].deadline <= now:
+            self._finish(self._queue.popleft())
 
     def _worker_failed(self, failed_slot: _WorkerSlot) -> None:
-        failed_requests: list[tuple[int, _PendingResponse]] = []
-        with self._condition:
-            failed_slot.alive = False
-            failed_slot.busy = False
-            if not any(slot.alive for slot in self._slots):
-                while self._queue:
-                    request = self._queue.popleft()
-                    pending = self._pending.pop(request.request_id, None)
-                    if pending is not None:
-                        failed_requests.append((request.request_id, pending))
-            self._condition.notify_all()
-
-        for request_id, pending in failed_requests:
-            diagnostic = f"All inference workers exited; request {request_id} was not processed"
-            pending.loop.call_soon_threadsafe(
-                _set_future_exception, pending.future, WorkerUnavailable(diagnostic)
-            )
+        failed_slot.alive = False
+        failed_slot.busy = False
+        if any(slot.alive for slot in self._slots):
+            return
+        while self._queue:
+            request = self._queue.popleft()
+            diagnostic = f"All inference workers exited; request {request.request_id} was not processed"
+            self._finish(request, error=WorkerUnavailable(diagnostic))
 
     def _finish(
         self,
-        request_id: int,
+        request: _Request,
         *,
         label: str | None = None,
         error: Exception | None = None,
     ) -> None:
-        with self._condition:
-            pending = self._pending.pop(request_id, None)
+        pending = self._pending.pop(request.request_id, None)
         if pending is None:
             return
+        if request.deadline <= monotonic():
+            error = RequestDeadlineExceeded()
         if error is not None:
             pending.loop.call_soon_threadsafe(_set_future_exception, pending.future, error)
         else:
