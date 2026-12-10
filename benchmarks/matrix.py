@@ -41,6 +41,11 @@ POLICY_ENV = {
     },
 }
 
+SOURCE_STATUS = [
+    "git", "status", "--porcelain", "--untracked-files=all", "--",
+    ":(glob)benchmarks/*.py", "scheduler_service", "pyproject.toml",
+]
+
 
 def trial_path(
     root: Path, policy: str, workload: str, workers: int, rate: int, seed: int
@@ -88,6 +93,22 @@ def read_report(path: Path) -> dict[str, Any]:
     return report
 
 
+def stop_service(process: subprocess.Popen[bytes]) -> None:
+    try:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=20)
+    except subprocess.TimeoutExpired:
+        pass
+    finally:
+        # The API process may have exited while its workers are still running.
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+
+
 def run_trial(
     args: argparse.Namespace, directory: Path, policy: str, workload: str,
     workers: int, rate: int, seed: int,
@@ -102,6 +123,8 @@ def run_trial(
     for number in range(len(previous) + 1, len(previous) + args.attempts + 1):
         attempt = directory / f"attempt-{number:04d}"
         attempt.mkdir()
+        status = attempt / "status.json"
+        write_status(status, {"valid": False, "reasons": ["Attempt did not finish"]})
         print(attempt, flush=True)
         settings = {
             "BENCHMARK": "1", "WORKER_COUNT": str(workers),
@@ -165,16 +188,15 @@ def run_trial(
                         shutil.copyfileobj(source, output)
                     raw.unlink()
                 finally:
-                    if process.poll() is None:
-                        process.terminate()
-                        try:
-                            process.wait(timeout=20)
-                        except subprocess.TimeoutExpired:
-                            os.killpg(process.pid, signal.SIGKILL)
-                            process.wait()
+                    stop_service(process)
+        except (KeyboardInterrupt, SystemExit) as error:
+            detail = str(error) or type(error).__name__
+            reasons.append(f"Attempt interrupted ({detail})")
+            write_status(status, {"valid": False, "reasons": reasons})
+            raise
         except (OSError, ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as error:
             reasons.append(str(error))
-        write_status(attempt / "status.json", {"valid": not reasons, "reasons": reasons})
+        write_status(status, {"valid": not reasons, "reasons": reasons})
         if not reasons:
             return True
     return False
@@ -217,13 +239,17 @@ def main() -> None:
 
 
 def run_matrix(args: argparse.Namespace) -> None:
+    if subprocess.check_output(SOURCE_STATUS, text=True).strip():
+        raise SystemExit("Commit or set aside local benchmark source changes on the inference host")
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     remote_checkout = shlex.quote(args.remote_checkout)
-    generator_host, generator_revision = subprocess.check_output(
+    generator_host, generator_revision, *generator_changes = subprocess.check_output(
         ["ssh", "-o", "BatchMode=yes", "--", args.generator,
-         f"cd {remote_checkout} && hostname && git rev-parse HEAD"],
+         f"cd {remote_checkout} && hostname && git rev-parse HEAD && {shlex.join(SOURCE_STATUS)}"],
         text=True, timeout=20,
     ).splitlines()
+    if generator_changes:
+        raise SystemExit("Commit or set aside local benchmark source changes on the load-generator host")
     if generator_host.casefold() == platform.node().casefold():
         raise SystemExit("The inference and load-generator hosts must be separate")
     if generator_revision != revision:

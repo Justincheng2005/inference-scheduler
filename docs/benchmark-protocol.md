@@ -216,7 +216,10 @@ samples. Retain the same generator for the entire final matrix.
 
 On the inference host, use the repository's service environment and cached
 ResNet-18 weights. On the separate load host, check out the same revision,
-install `.[benchmark]`, and cache the CIFAR-10 test split. Make the inference
+install `.[benchmark]`, and cache the CIFAR-10 test split. At launch and on
+resume, the runner checks both checkouts for local changes to benchmark and
+service source files and `pyproject.toml`. Keep those files fixed throughout
+the run. Make the inference
 host's private IP and benchmark port reachable from the load host. Set up
 noninteractive SSH from the inference host to the load host before running:
 
@@ -241,7 +244,8 @@ The default output directory is `benchmarks/results/`. Each trial has a
 directory named by worker count, workload, rate, seed, and policy under
 `trials/`. Generator qualification reports use `qualification/`. Every
 `attempt-*` directory keeps the service log, client stderr when invoked,
-and `status.json` with its validity and diagnostics. Reports are compressed
+and `status.json` with its validity and diagnostics. Interrupted attempts
+remain invalid and are retried on resume. Reports are compressed
 as `trial.json.gz`. If the client cannot produce a JSON report, any partial
 response is retained as `client.stdout`. `hosts.json` identifies the inference
 and load hosts used across the matrix.

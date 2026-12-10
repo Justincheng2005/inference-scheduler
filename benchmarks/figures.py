@@ -14,7 +14,7 @@ from matplotlib import pyplot as plt  # type: ignore[import-untyped,import-not-f
 
 from .matrix import (
     DURATION, FAILURE_LIMIT_PCT, P95_LIMIT_MS, POLICIES, QUEUE_CAPACITY,
-    WORKERS, WORKLOADS,
+    WORKERS, WORKLOADS, backlog_segments,
 )
 
 
@@ -107,13 +107,14 @@ def render(
             axis.grid(axis="y", color="#e2e8f0")
             axis.set_axisbelow(True)
             axis.set_title(f"{workload.capitalize()} · {workers} {'worker' if workers == 1 else 'workers'}")
+            segments = backlog_segments(workload)
             if workload == "bursty":
-                for quiet in range(1, DURATION, 2):
-                    axis.axvspan(quiet, quiet + 1, color="#dbeafe", alpha=0.6)
+                for begin, end in segments:
+                    axis.axvspan(begin, end, color="#dbeafe", alpha=0.6)
                 axis.axhline(2, color="#151515", linestyle="--", linewidth=1)
             else:
-                for boundary in (DURATION / 3, 2 * DURATION / 3):
-                    axis.axvline(boundary, color="#cbd5e1", linestyle="--")
+                for begin, _ in segments[1:]:
+                    axis.axvline(begin, color="#cbd5e1", linestyle="--")
             for policy in POLICIES:
                 for trial in groups.get((policy, workload, workers, MATCHED_RATE), []):
                     axis.plot(
