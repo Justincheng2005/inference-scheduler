@@ -1,6 +1,12 @@
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from io import BytesIO
-from multiprocessing import active_children
+from logging import LogRecord
+from multiprocessing import active_children, get_context
 from multiprocessing.connection import Connection
+from multiprocessing.synchronize import Event as ProcessEvent
+from threading import Event
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -8,6 +14,12 @@ from PIL import Image, ImageDraw
 
 from scheduler_service import worker as worker_module
 from scheduler_service.api import app
+from scheduler_service.worker import _serve as serve_worker
+
+
+@pytest.fixture(autouse=True)
+def one_worker_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("INFERENCE_WORKER_COUNT", "1")
 
 
 @pytest.fixture(scope="module")
@@ -27,6 +39,65 @@ def test_predict_returns_an_imagenet_label(png_image: bytes) -> None:
     assert response.json() == {"label": "tennis ball"}
 
 
+def _serve_with_blocked_image(
+    connection: Connection,
+    *,
+    blocked_image: bytes,
+    started: ProcessEvent,
+    release: ProcessEvent,
+) -> None:
+    receive = connection.recv
+
+    def receive_with_gate() -> tuple[int, bytes]:
+        request_id, image = receive()
+        if image == blocked_image:
+            started.set()
+            if not release.wait(timeout=10):
+                raise TimeoutError("First inference request was not released")
+        return request_id, image
+
+    with patch.object(connection, "recv", receive_with_gate):
+        serve_worker(connection)
+
+
+def test_real_workers_route_predictions_that_finish_out_of_order(
+    png_image: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("INFERENCE_WORKER_COUNT", "2")
+    red_image = BytesIO()
+    Image.new("RGB", (64, 64), color=(255, 0, 0)).save(red_image, format="PNG")
+    context = get_context("spawn")
+    started = context.Event()
+    release = context.Event()
+    monkeypatch.setattr(
+        worker_module,
+        "_serve",
+        partial(
+            _serve_with_blocked_image,
+            blocked_image=png_image,
+            started=started,
+            release=release,
+        ),
+    )
+
+    with TestClient(app, headers={"Content-Type": "image/png"}) as client:
+        with ThreadPoolExecutor(max_workers=2) as callers:
+            first = callers.submit(client.post, "/predict", content=png_image)
+            try:
+                assert started.wait(timeout=5)
+                second = callers.submit(
+                    client.post, "/predict", content=red_image.getvalue()
+                ).result(timeout=5)
+                assert second.status_code == 200
+                assert second.json() == {"label": "nematode"}
+                assert not first.done()
+            finally:
+                release.set()
+            response = first.result(timeout=5)
+            assert response.status_code == 200
+            assert response.json() == {"label": "tennis ball"}
+
+
 @pytest.mark.parametrize("case", ["empty", "non-image", "truncated-png"])
 def test_invalid_image_leaves_worker_available(png_image: bytes, case: str) -> None:
     invalid_images = {
@@ -43,19 +114,34 @@ def test_invalid_image_leaves_worker_available(png_image: bytes, case: str) -> N
         assert prediction.json() == {"label": "tennis ball"}
 
 
-def test_predict_returns_service_unavailable_after_worker_exit(png_image: bytes) -> None:
-    existing_children = set(active_children())
-    with TestClient(app, headers={"Content-Type": "image/png"}) as client:
-        # Terminate only the child started by this server's lifespan.
-        (worker,) = set(active_children()) - existing_children
-        worker.terminate()
-        worker.join(timeout=5)
-        assert not worker.is_alive()
+def test_idle_worker_exit_is_logged_before_another_request(
+    png_image: bytes, caplog: pytest.LogCaptureFixture
+) -> None:
+    reported_exit = Event()
 
-        response = client.post("/predict", content=png_image)
+    def observe_exit(record: LogRecord) -> bool:
+        if "exited unexpectedly" in record.getMessage():
+            reported_exit.set()
+        return True
+
+    caplog.handler.addFilter(observe_exit)
+    try:
+        existing_children = set(active_children())
+        with TestClient(app, headers={"Content-Type": "image/png"}) as client:
+            # Terminate only the child started by this server's lifespan.
+            (worker,) = set(active_children()) - existing_children
+            pid = worker.pid
+            worker.terminate()
+            assert reported_exit.wait(timeout=2)
+            exitcode = worker.exitcode
+            response = client.post("/predict", content=png_image)
+    finally:
+        caplog.handler.removeFilter(observe_exit)
 
     assert response.status_code == 503
-    assert response.json() == {"detail": "Inference worker unavailable"}
+    assert exitcode is not None
+    assert f"process {pid}" in caplog.text
+    assert f"exit code {exitcode}" in caplog.text
 
 
 @pytest.mark.parametrize("value", ["invalid", "nan", "inf", "0", "-1"])
