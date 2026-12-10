@@ -131,6 +131,20 @@ failed worker pool. Restart the service before the next trial. Pass the
 previous report's `service_id` as `--invalid-service-id` to verify that the
 next trial uses a fresh instance.
 
+## Final policy comparison
+
+The [benchmark protocol](docs/benchmark-protocol.md#run-the-final-matrix)
+documents the dedicated load generator, the matrix command, and how to
+regenerate the results from saved reports.
+
+<!-- BEGIN FINAL BENCHMARK -->
+
+The final matrix is pending qualification of a separate load-generator host.
+The shared targets are 120 ms end-to-end p95 and a 1% failure rate, with
+stable queue depth in every trial.
+
+<!-- END FINAL BENCHMARK -->
+
 ## Verify
 
 ```sh

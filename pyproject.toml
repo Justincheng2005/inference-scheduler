@@ -16,6 +16,7 @@ dependencies = [
 
 [project.optional-dependencies]
 benchmark = ["httpx2"]
+analysis = ["matplotlib>=3.8"]
 test = ["httpx2", "mypy>=1.13", "pytest>=8"]
 
 [tool.setuptools.packages.find]

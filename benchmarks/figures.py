@@ -1,0 +1,119 @@
+"""Figures for the frozen policy comparison."""
+
+from pathlib import Path
+from statistics import median
+
+import matplotlib  # type: ignore[import-untyped,import-not-found]
+
+matplotlib.use("Agg")
+
+from matplotlib import pyplot as plt  # type: ignore[import-untyped,import-not-found]
+
+from .analyze import Trial, criteria
+from .matrix import (
+    DURATION, FAILURE_LIMIT_PCT, P95_LIMIT_MS, POLICIES, QUEUE_CAPACITY,
+    SEEDS, WORKERS, WORKLOADS,
+)
+
+
+COLORS = dict(zip(POLICIES, ("#334155", "#175cd3", "#a32f40"), strict=True))
+MATCHED_RATE = 100
+
+
+def save(figure, output: Path) -> None:
+    for suffix in ("svg", "png"):
+        figure.savefig(output.with_suffix(f".{suffix}"), dpi=160, facecolor="white")
+    plt.close(figure)
+
+
+def render(root: Path, groups: dict[tuple[str, str, int, int], list[Trial]]) -> None:
+    figure, axes = plt.subplots(4, 3, figsize=(15, 9), sharex=True)
+    figure.suptitle("CPU inference under steady and bursty demand", fontsize=22, y=0.98)
+    figure.subplots_adjust(left=0.11, bottom=0.14, top=0.87, right=0.98, hspace=0.25, wspace=0.23)
+    plotted_metrics = (
+        ("throughput_rps", "Throughput (req/s)", None),
+        ("p95_latency_ms", "End-to-end p95 (ms)", P95_LIMIT_MS),
+        ("failure_pct", "Request failures (%)", FAILURE_LIMIT_PCT),
+    )
+    for index, (workers, workload) in enumerate(
+        (workers, workload) for workers in WORKERS for workload in WORKLOADS
+    ):
+        for column, (metric, title, limit) in enumerate(plotted_metrics):
+            axis = axes[index, column]
+            axis.set_ylim(bottom=0)
+            axis.grid(axis="y", color="#e2e8f0")
+            axis.set_axisbelow(True)
+            if index == 0:
+                axis.set_title(title, fontsize=12)
+            if column == 0:
+                axis.set_ylabel(f"{workers} {'worker' if workers == 1 else 'workers'}\n{workload.capitalize()}")
+            if limit is not None:
+                axis.axhline(limit, color="#151515", linestyle="--", linewidth=1)
+            for policy in POLICIES:
+                for (group_policy, shape, count, rate), trials in groups.items():
+                    if (group_policy, shape, count) != (policy, workload, workers):
+                        continue
+                    values = [value for trial in trials if (value := trial.metrics[metric]) is not None]
+                    if not values:
+                        continue
+                    center = median(values)
+                    passed = len(trials) == len(SEEDS) and all(all(criteria(trial)) for trial in trials)
+                    axis.errorbar(
+                        rate, center, yerr=[[center - min(values)], [max(values) - center]],
+                        fmt="o", markersize=4, capsize=2, color=COLORS[policy],
+                        markerfacecolor=COLORS[policy] if passed else "white",
+                    )
+            if index == len(axes) - 1:
+                axis.set_xlabel("Mean offered rate (req/s)")
+    handles = [
+        axes[0, 0].plot([], [], marker="o", color=COLORS[policy], label=policy.capitalize())[0]
+        for policy in POLICIES
+    ]
+    figure.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0.94), ncols=3, frameon=False)
+    figure.text(
+        0.5, 0.045,
+        f"Median and range of valid trials. Filled markers pass all criteria in every trial. "
+        f"Dashed lines mark {P95_LIMIT_MS} ms and {FAILURE_LIMIT_PCT}%.",
+        ha="center", fontsize=11,
+    )
+    save(figure, root / "policy-comparison")
+
+    figure, axes = plt.subplots(2, 2, figsize=(14, 7.8), sharex=True, sharey=True)
+    figure.suptitle(f"Queue depth at {MATCHED_RATE} requests/s mean offered load", fontsize=22, y=0.98)
+    figure.subplots_adjust(left=0.08, bottom=0.15, top=0.84, right=0.98, hspace=0.22, wspace=0.11)
+    for row, workers in enumerate(WORKERS):
+        for column, workload in enumerate(WORKLOADS):
+            axis = axes[row, column]
+            axis.set(xlim=(0, DURATION), ylim=(-2, QUEUE_CAPACITY + 3), xticks=range(0, DURATION + 1, 2))
+            axis.grid(axis="y", color="#e2e8f0")
+            axis.set_axisbelow(True)
+            axis.set_title(f"{workload.capitalize()} · {workers} {'worker' if workers == 1 else 'workers'}")
+            if workload == "bursty":
+                for quiet in range(1, DURATION, 2):
+                    axis.axvspan(quiet, quiet + 1, color="#dbeafe", alpha=0.6)
+                axis.axhline(2, color="#151515", linestyle="--", linewidth=1)
+            else:
+                for boundary in (DURATION / 3, 2 * DURATION / 3):
+                    axis.axvline(boundary, color="#cbd5e1", linestyle="--")
+            for policy in POLICIES:
+                for trial in groups.get((policy, workload, workers, MATCHED_RATE), []):
+                    axis.plot(
+                        [(sample.start + sample.end) / 2 for sample in trial.queue],
+                        [sample.depth for sample in trial.queue],
+                        color=COLORS[policy], linewidth=1.35, marker="o", markersize=2, alpha=0.55,
+                    )
+            if column == 0:
+                axis.set_ylabel("Queued requests")
+            if row == len(WORKERS) - 1:
+                axis.set_xlabel("Seconds into measurement")
+    handles = [
+        axes[0, 0].plot([], [], color=COLORS[policy], label=policy.capitalize())[0]
+        for policy in POLICIES
+    ]
+    figure.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0.93), ncols=3, frameon=False)
+    figure.text(
+        0.5, 0.048,
+        "One line per valid trial. Shaded intervals are quiet. Each must have a reading at or below two queued requests.",
+        ha="center", fontsize=11,
+    )
+    save(figure, root / "matched-queue-depth")
