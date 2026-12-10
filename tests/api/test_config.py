@@ -18,7 +18,7 @@ def test_worker_pool_queue_and_deadline_are_configurable(
     assert settings.queue_capacity == 17
     assert settings.request_timeout_seconds == 4.5
     assert settings.max_batch_size == 8
-    assert settings.batch_timeout_seconds == 0.025
+    assert settings.batching_timeout_seconds == 0.025
 
 
 @pytest.mark.parametrize(

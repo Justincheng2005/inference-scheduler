@@ -8,7 +8,7 @@ DEFAULT_QUEUE_CAPACITY = 100
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 30.0
 DEFAULT_STARTUP_TIMEOUT_SECONDS = 300.0
 DEFAULT_MAX_BATCH_SIZE = 1
-DEFAULT_BATCH_TIMEOUT_SECONDS = 0.01
+DEFAULT_BATCHING_TIMEOUT_SECONDS = 0.01
 
 
 @dataclass(frozen=True)
@@ -18,7 +18,7 @@ class Settings:
     request_timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS
     worker_startup_timeout_seconds: float = DEFAULT_STARTUP_TIMEOUT_SECONDS
     max_batch_size: int = DEFAULT_MAX_BATCH_SIZE
-    batch_timeout_seconds: float = DEFAULT_BATCH_TIMEOUT_SECONDS
+    batching_timeout_seconds: float = DEFAULT_BATCHING_TIMEOUT_SECONDS
 
     @classmethod
     def from_environment(cls) -> "Settings":
@@ -38,8 +38,8 @@ class Settings:
             max_batch_size=_positive_integer(
                 "INFERENCE_MAX_BATCH_SIZE", DEFAULT_MAX_BATCH_SIZE
             ),
-            batch_timeout_seconds=_positive_number(
-                "INFERENCE_BATCH_TIMEOUT_SECONDS", DEFAULT_BATCH_TIMEOUT_SECONDS
+            batching_timeout_seconds=_positive_number(
+                "INFERENCE_BATCH_TIMEOUT_SECONDS", DEFAULT_BATCHING_TIMEOUT_SECONDS
             ),
         )
 

@@ -106,22 +106,37 @@ def test_real_workers_route_predictions_that_finish_out_of_order(
             assert response.json() == {"label": "tennis ball"}
 
 
+_UNSUPPORTED_IMAGE = b"image with unsupported pixel format"
+
+
 def _serve_recording_forward_calls(
     connection: Connection, *, forward_calls: Connection
 ) -> None:
     from torchvision.models.resnet import ResNet  # type: ignore[import-untyped]
 
     forward = ResNet.forward
+    open_image = Image.open
 
     def record_batch_size(model: ResNet, images: torch.Tensor) -> torch.Tensor:
         forward_calls.send(images.shape[0])
         return forward(model, images)
 
-    with forward_calls, patch.object(ResNet, "forward", record_batch_size):
+    def open_with_unsupported_format(image: BytesIO) -> Image.Image:
+        if image.getvalue() == _UNSUPPORTED_IMAGE:
+            raise NotImplementedError("Unsupported image pixel format")
+        return open_image(image)
+
+    with (
+        forward_calls,
+        patch.object(ResNet, "forward", record_batch_size),
+        patch.object(Image, "open", open_with_unsupported_format),
+    ):
         serve_worker(connection)
 
 
-@pytest.mark.parametrize("corruption", ["unrecognized", "invalid-png-chunk"])
+@pytest.mark.parametrize(
+    "corruption", ["unrecognized", "invalid-png-chunk", "unsupported-pixel-format"]
+)
 def test_fixed_batch_uses_one_forward_pass_and_isolates_a_corrupt_image(
     png_image: bytes,
     red_png_image: bytes,
@@ -137,6 +152,8 @@ def test_fixed_batch_uses_one_forward_pass_and_isolates_a_corrupt_image(
         header = png_image[:33]
         empty_idat = b"\x00" * 4 + b"IDAT" + crc32(b"IDAT").to_bytes(4, "big")
         corrupt_image = header + empty_idat + b"\x00" * 4 + b"!!!!"
+    elif corruption == "unsupported-pixel-format":
+        corrupt_image = _UNSUPPORTED_IMAGE
     recorded, forward_calls = get_context("spawn").Pipe(duplex=False)
     with recorded, forward_calls:
         monkeypatch.setattr(

@@ -23,7 +23,7 @@ def test_fixed_batch_dispatches_at_size_cap_before_timeout(
             queue_capacity=4,
             request_timeout_seconds=10,
             max_batch_size=2,
-            batch_timeout_seconds=5,
+            batching_timeout_seconds=5,
         )
         try:
             first = asyncio.create_task(scheduler.predict(b"first"))
@@ -54,7 +54,7 @@ def test_partial_batch_timeout_uses_the_oldest_original_enqueue_time(
             queue_capacity=4,
             request_timeout_seconds=10,
             max_batch_size=3,
-            batch_timeout_seconds=5,
+            batching_timeout_seconds=5,
         )
         try:
             first = asyncio.create_task(scheduler.predict(b"first"))
@@ -89,7 +89,7 @@ def test_partial_batch_dispatches_after_timeout_when_a_busy_worker_finishes(
             queue_capacity=4,
             request_timeout_seconds=10,
             max_batch_size=2,
-            batch_timeout_seconds=5,
+            batching_timeout_seconds=5,
         )
         try:
             active = asyncio.create_task(scheduler.predict(b"active"))

@@ -9,7 +9,7 @@ from threading import Condition, Thread
 from time import monotonic
 from typing import Protocol
 
-from .config import DEFAULT_BATCH_TIMEOUT_SECONDS, DEFAULT_MAX_BATCH_SIZE
+from .config import DEFAULT_BATCHING_TIMEOUT_SECONDS, DEFAULT_MAX_BATCH_SIZE
 
 type Batch = tuple[tuple[int, bytes], ...]
 type BatchResults = dict[int, str | None]
@@ -71,7 +71,7 @@ class InferenceScheduler:
         queue_capacity: int,
         request_timeout_seconds: float,
         max_batch_size: int = DEFAULT_MAX_BATCH_SIZE,
-        batch_timeout_seconds: float = DEFAULT_BATCH_TIMEOUT_SECONDS,
+        batching_timeout_seconds: float = DEFAULT_BATCHING_TIMEOUT_SECONDS,
     ) -> None:
         if not workers:
             raise ValueError("At least one inference worker is required")
@@ -81,7 +81,7 @@ class InferenceScheduler:
             raise ValueError("Request timeout must be positive")
         if max_batch_size <= 0:
             raise ValueError("Maximum batch size must be positive")
-        if not isfinite(batch_timeout_seconds) or batch_timeout_seconds <= 0:
+        if not isfinite(batching_timeout_seconds) or batching_timeout_seconds <= 0:
             raise ValueError("Batching timeout must be finite and positive")
 
         self._slots = [_WorkerSlot(worker, index) for index, worker in enumerate(workers)]
@@ -91,7 +91,7 @@ class InferenceScheduler:
         self._queue_capacity = queue_capacity
         self._request_timeout_seconds = request_timeout_seconds
         self._max_batch_size = max_batch_size
-        self._batch_timeout_seconds = batch_timeout_seconds
+        self._batching_timeout_seconds = batching_timeout_seconds
         self._condition = Condition()
         self._closing = False
         self._threads = [
@@ -166,7 +166,9 @@ class InferenceScheduler:
                         break
                     wait_seconds = _IDLE_EXIT_CHECK_SECONDS
                     if self._queue:
-                        wait_seconds = min(wait_seconds, self._batch_ready_at() - now)
+                        wait_seconds = min(
+                            wait_seconds, self._partial_batch_ready_at() - now
+                        )
                     self._condition.wait(timeout=wait_seconds)
                 if self._closing:
                     return
@@ -211,15 +213,18 @@ class InferenceScheduler:
         for slot in self._slots:
             if not self._queue:
                 return
-            if len(self._queue) < self._max_batch_size and now < self._batch_ready_at():
+            if (
+                len(self._queue) < self._max_batch_size
+                and now < self._partial_batch_ready_at()
+            ):
                 return
             if slot.alive and not slot.batch:
                 size = min(len(self._queue), self._max_batch_size)
                 slot.batch = tuple(self._queue.popleft() for _ in range(size))
                 self._condition.notify_all()
 
-    def _batch_ready_at(self) -> float:
-        return self._queue[0].enqueued_at + self._batch_timeout_seconds
+    def _partial_batch_ready_at(self) -> float:
+        return self._queue[0].enqueued_at + self._batching_timeout_seconds
 
     def _discard_expired_queued_requests(self, now: float) -> None:
         # A shared timeout makes FIFO order the same as deadline order.

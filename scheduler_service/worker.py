@@ -41,6 +41,7 @@ def _serve(connection: Connection) -> None:
                     ValueError,
                     EOFError,
                     SyntaxError,
+                    NotImplementedError,
                     Image.DecompressionBombError,
                 ):
                     results[request_id] = None
