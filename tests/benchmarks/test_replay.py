@@ -48,23 +48,38 @@ def test_replay_reports_rejections_server_timeouts_and_a_client_deadline() -> No
         async def predict(request: httpx2.Request) -> httpx2.Response:
             if request.content == b"slow":
                 await asyncio.Event().wait()
+            if request.content == b"queue-full":
+                return httpx2.Response(503, json={"detail": "Inference queue is full"})
+            if request.content == b"worker-unavailable":
+                return httpx2.Response(503, json={"detail": "Inference worker exited"})
             return httpx2.Response(int(request.content), text="server diagnostic")
 
         async with httpx2.AsyncClient(transport=httpx2.MockTransport(predict)) as client:
             report = await replay(
                 client,
                 "http://service/predict",
-                tuple(ScheduledSend(0, index) for index in range(4)),
-                {0: b"503", 1: b"504", 2: b"slow", 3: b"422"},
+                tuple(ScheduledSend(0, index) for index in range(5)),
+                {
+                    0: b"queue-full",
+                    1: b"worker-unavailable",
+                    2: b"504",
+                    3: b"slow",
+                    4: b"422",
+                },
                 duration_seconds=1,
                 request_timeout_seconds=0.01,
             )
 
         assert report.failures == {
-            "rejected": 1, "server_timeout": 1, "client_timeout": 1, "http_error": 1,
+            "rejected": 1,
+            "server_unavailable": 1,
+            "server_timeout": 1,
+            "client_timeout": 1,
+            "http_error": 1,
         }
-        assert [result.status_code for result in report.sends] == [503, 504, None, 422]
-        assert report.sends[0].error == "server diagnostic"
+        assert [result.status_code for result in report.sends] == [503, 503, 504, None, 422]
+        assert report.sends[1].error is not None
+        assert "Inference worker exited" in report.sends[1].error
         assert report.successful_completions_per_second == 0
         assert report.mean_latency_seconds is None
         assert report.p95_latency_seconds is None

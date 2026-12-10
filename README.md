@@ -72,8 +72,8 @@ policies. The default workload uses steady Poisson arrivals. For bursty traffic,
 pass `--burst ON_SECONDS OFF_SECONDS` and use a duration spanning whole cycles
 so `--rate` is the mean offered rate across the measurement window.
 
-The JSON report includes scheduled and actual client send offsets, outcome and
-HTTP status for each request, and a failure breakdown. The client dispatches
+The JSON report includes scheduled offsets and actual dispatch offsets at the
+HTTP client, plus the outcome and status for each request. The client dispatches
 requests independently of response completion. A send is missed if the client
 reaches it after the measurement window or after the optional
 `--send-tolerance-seconds` threshold. When the tolerance is omitted, all sends
@@ -83,8 +83,9 @@ Throughput counts successful responses received within the window, divided by
 its duration. The client waits for in-flight outcomes after the window, bounded
 by `--request-timeout-seconds` per request. Mean and nearest-rank p95 latency
 include all successful sends, including responses received during that drain.
-HTTP 503, HTTP 504, other HTTP errors, client timeouts, and transport errors
-are reported separately from missed sends.
+The failure breakdown distinguishes full-queue rejections from other HTTP 503
+responses, server timeouts (HTTP 504), client timeouts, other HTTP errors, and
+transport errors. Missed sends have their own count.
 
 Two local smoke replays using the example settings produced identical schedules
 of 32 sends. Each received 32 successful responses, 31 within the measurement

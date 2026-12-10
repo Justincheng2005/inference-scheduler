@@ -10,8 +10,8 @@ from typing import Literal
 import httpx2
 
 Outcome = Literal[
-    "success", "missed", "rejected", "server_timeout", "client_timeout",
-    "http_error", "transport_error",
+    "success", "missed", "rejected", "server_unavailable", "server_timeout",
+    "client_timeout", "http_error", "transport_error",
 ]
 
 
@@ -75,18 +75,28 @@ def plan_sends(
     schedule: list[ScheduledSend] = []
     while True:
         active_time += arrivals.expovariate(active_rate)
+        if active_time >= duration_seconds:
+            return tuple(schedule)
         scheduled_at = active_time
         if burst is not None:
             # Insert the quiet intervals between consecutive active windows.
             cycles, within_burst = divmod(active_time, on)
             scheduled_at = cycles * (on + off) + within_burst
-        if scheduled_at >= duration_seconds:
-            return tuple(schedule)
+            if scheduled_at >= duration_seconds:
+                return tuple(schedule)
 
         index_in_cycle = len(schedule) % image_count
         if index_in_cycle == 0:
             image_order.shuffle(indices)
         schedule.append(ScheduledSend(scheduled_at, indices[index_in_cycle]))
+
+
+def _is_queue_rejection(response: httpx2.Response) -> bool:
+    try:
+        body = response.json()
+    except ValueError:
+        return False
+    return isinstance(body, dict) and body.get("detail") == "Inference queue is full"
 
 
 async def replay(
@@ -136,7 +146,7 @@ async def replay(
             if response.is_success:
                 outcome = "success"
             elif status_code == 503:
-                outcome = "rejected"
+                outcome = "rejected" if _is_queue_rejection(response) else "server_unavailable"
             elif status_code == 504:
                 outcome = "server_timeout"
             else:
