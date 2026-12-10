@@ -11,10 +11,10 @@ from typing import Protocol, runtime_checkable
 
 from .adaptive import AdaptiveBatching
 from .config import (
-    ADAPTIVE_BATCH_SIZES,
     DEFAULT_BATCHING_TIMEOUT_SECONDS,
     DEFAULT_MAX_BATCH_SIZE,
     AdaptiveSettings,
+    validate_adaptive_batch_size,
 )
 
 type Batch = tuple[tuple[int, bytes], ...]
@@ -99,8 +99,8 @@ class InferenceScheduler:
             raise ValueError("Maximum batch size must be positive")
         if not isfinite(batching_timeout_seconds) or batching_timeout_seconds <= 0:
             raise ValueError("Batching timeout must be finite and positive")
-        if adaptive and max_batch_size > ADAPTIVE_BATCH_SIZES[-1]:
-            raise ValueError("Maximum batch size cannot exceed 8 in adaptive mode")
+        if adaptive is not None:
+            validate_adaptive_batch_size(max_batch_size)
 
         self._slots = [_WorkerSlot(worker, index) for index, worker in enumerate(workers)]
         self._queue: deque[_Request] = deque()
@@ -241,8 +241,15 @@ class InferenceScheduler:
                     return
                 for request in active:
                     self._finish(request, label=results[request.request_id])
-                if self._adaptive is not None and isinstance(slot.worker, TimedWorker):
-                    self._adaptive.record_execution(len(batch), slot.worker.last_execution_seconds)
+                # Decode failures reduce the number of images in the forward pass.
+                if (
+                    self._adaptive is not None
+                    and isinstance(slot.worker, TimedWorker)
+                    and all(label is not None for label in results.values())
+                ):
+                    self._adaptive.record_execution(
+                        len(batch), slot.worker.last_execution_seconds
+                    )
                 slot.batch = ()
                 self._dispatch(monotonic())
 

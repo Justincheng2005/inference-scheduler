@@ -12,6 +12,14 @@ DEFAULT_BATCHING_TIMEOUT_SECONDS = 0.01
 ADAPTIVE_BATCH_SIZES = (1, 2, 4, 8)
 
 
+def validate_adaptive_batch_size(max_batch_size: int) -> None:
+    limit = ADAPTIVE_BATCH_SIZES[-1]
+    if max_batch_size > limit:
+        raise ValueError(
+            f"INFERENCE_MAX_BATCH_SIZE cannot exceed {limit} in adaptive mode"
+        )
+
+
 @dataclass(frozen=True)
 class AdaptiveSettings:
     max_wait_seconds: float = 0.01
@@ -72,8 +80,8 @@ class Settings:
             "INFERENCE_MAX_BATCH_SIZE",
             ADAPTIVE_BATCH_SIZES[-1] if adaptive else DEFAULT_MAX_BATCH_SIZE,
         )
-        if adaptive and max_batch_size > ADAPTIVE_BATCH_SIZES[-1]:
-            raise ValueError("INFERENCE_MAX_BATCH_SIZE cannot exceed 8 in adaptive mode")
+        if adaptive is not None:
+            validate_adaptive_batch_size(max_batch_size)
         return cls(
             worker_count=_positive_integer("INFERENCE_WORKER_COUNT", DEFAULT_WORKER_COUNT),
             queue_capacity=_positive_integer(

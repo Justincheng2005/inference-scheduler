@@ -7,6 +7,22 @@ from scheduler_service.api import create_app
 from tests.controlled_worker import ControlledWorker
 
 
+def test_adaptive_accepts_a_worker_factory_without_timing_support(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("INFERENCE_BATCH_POLICY", "adaptive")
+    monkeypatch.setenv("INFERENCE_WORKER_COUNT", "1")
+
+    def factory(*, startup_timeout_seconds: float) -> ControlledWorker:
+        return ControlledWorker()
+
+    with TestClient(create_app(worker_factory=factory)) as client:
+        response = client.post("/predict", content=b"image")
+
+    assert response.status_code == 200
+    assert response.json() == {"label": "image"}
+
+
 def test_full_waiting_queue_returns_service_unavailable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
