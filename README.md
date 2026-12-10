@@ -28,14 +28,25 @@ The pool and overload behavior can be configured before startup:
 | `INFERENCE_WORKER_COUNT` | `2` | Number of worker processes |
 | `INFERENCE_QUEUE_CAPACITY` | `100` | Maximum requests waiting for a worker |
 | `INFERENCE_REQUEST_TIMEOUT_SECONDS` | `30` | Shared deadline from admission through inference |
-| `INFERENCE_MAX_BATCH_SIZE` | `1` | Maximum requests per batch. Use a value greater than 1 for fixed batching |
-| `INFERENCE_BATCH_TIMEOUT_SECONDS` | `0.01` | Age of the oldest queued request at which a partial batch becomes eligible |
+| `INFERENCE_BATCH_POLICY` | `fixed` | Set to `adaptive` to enable adaptive batching |
+| `INFERENCE_MAX_BATCH_SIZE` | `1` for fixed, `8` for adaptive | Maximum requests per batch. Use a value greater than 1 for fixed batching. Adaptive mode accepts caps from 1 through 8 |
+| `INFERENCE_BATCH_TIMEOUT_SECONDS` | `0.01` | Fixed batching timeout measured from the oldest queued request's admission |
+| `INFERENCE_ADAPTIVE_MAX_WAIT_SECONDS` | `0.01` | Maximum deliberate wait from the oldest request's admission |
+| `INFERENCE_ADAPTIVE_ARRIVAL_ALPHA` | `0.2` | Weight of the newest interarrival sample, in (0, 1] |
+| `INFERENCE_ADAPTIVE_EXECUTION_ALPHA` | `0.2` | Weight of the newest worker execution sample for its batch size, in (0, 1] |
+| `INFERENCE_ADAPTIVE_RESERVE_SECONDS` | `0.005` | Time reserved for HTTP and worker handoff in the adaptive deadline check |
 
-The defaults run individual inference. The pilot will choose the fixed-batching
-size and timeout. An idle worker takes the oldest requests from the shared FIFO
-queue as soon as it can fill a batch or the oldest request reaches the batching
-timeout. If all workers are busy, the next available worker takes an eligible
-batch. A full queue returns HTTP 503. A
+The defaults run individual inference. In fixed batching, an idle worker takes
+the oldest requests from the shared FIFO queue when it can fill a batch or the
+oldest request reaches the batching timeout. Adaptive batching considers the next
+size among 1, 2, 4, and 8 within the cap. It waits only when estimated execution
+per image improves and the estimated fill and execution fit the oldest request's
+remaining budget after the reserve. Workers warm up each size through the cap to
+seed estimates for partial batches too. The pilot will choose final settings for
+both batching policies.
+
+If all workers are busy, the next available worker takes an eligible batch.
+A full queue returns HTTP 503. A
 request that reaches its deadline returns HTTP 504; queued expired requests are
 removed, and results from already dispatched expired requests are discarded.
 If a worker exits unexpectedly, its active requests return HTTP 503 with a

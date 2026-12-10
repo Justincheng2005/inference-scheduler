@@ -1,5 +1,6 @@
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from functools import partial
 from typing import Annotated
 
 from fastapi import Body, FastAPI, HTTPException, Request
@@ -24,7 +25,15 @@ def create_app(*, worker_factory: Callable[..., Worker] | None = None) -> FastAP
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         settings = Settings.from_environment()
-        factory = worker_factory or InferenceWorker
+        factory = worker_factory or partial(
+            InferenceWorker,
+            # Seed partial sizes too, so their cost can be compared to the next candidate.
+            warmup_batch_sizes=(
+                tuple(range(1, settings.max_batch_size + 1))
+                if settings.adaptive is not None
+                else ()
+            ),
+        )
         workers: list[Worker] = []
         scheduler: InferenceScheduler | None = None
         try:
@@ -40,6 +49,7 @@ def create_app(*, worker_factory: Callable[..., Worker] | None = None) -> FastAP
                 request_timeout_seconds=settings.request_timeout_seconds,
                 max_batch_size=settings.max_batch_size,
                 batching_timeout_seconds=settings.batching_timeout_seconds,
+                adaptive=settings.adaptive,
             )
             app.state.scheduler = scheduler
             yield
