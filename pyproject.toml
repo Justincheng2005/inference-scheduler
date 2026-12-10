@@ -15,7 +15,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+benchmark = ["httpx2"]
 test = ["httpx2", "mypy>=1.13", "pytest>=8"]
 
 [tool.setuptools.packages.find]
-include = ["scheduler_service"]
+include = ["scheduler_service", "benchmarks"]
