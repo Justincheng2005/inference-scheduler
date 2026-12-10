@@ -24,22 +24,25 @@ def create_app(*, worker_factory: Callable[..., Worker] | None = None) -> FastAP
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         settings = Settings.from_environment()
-        factory = worker_factory or InferenceWorker
+        factory: Callable[..., Worker] = worker_factory or InferenceWorker
+        worker_options: dict[str, float | tuple[int, ...]] = {
+            "startup_timeout_seconds": settings.worker_startup_timeout_seconds
+        }
+        if settings.adaptive is not None:
+            # Seed partial sizes too, so their cost can be compared to the next candidate.
+            worker_options["warmup_batch_sizes"] = tuple(range(1, settings.max_batch_size + 1))
         workers: list[Worker] = []
         scheduler: InferenceScheduler | None = None
         try:
             for _ in range(settings.worker_count):
-                workers.append(
-                    factory(
-                        startup_timeout_seconds=settings.worker_startup_timeout_seconds
-                    )
-                )
+                workers.append(factory(**worker_options))
             scheduler = InferenceScheduler(
                 workers,
                 queue_capacity=settings.queue_capacity,
                 request_timeout_seconds=settings.request_timeout_seconds,
                 max_batch_size=settings.max_batch_size,
                 batching_timeout_seconds=settings.batching_timeout_seconds,
+                adaptive=settings.adaptive,
             )
             app.state.scheduler = scheduler
             yield

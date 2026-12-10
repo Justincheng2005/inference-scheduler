@@ -41,7 +41,11 @@ def red_png_image() -> bytes:
     return encoded_image.getvalue()
 
 
-def test_predict_returns_an_imagenet_label(png_image: bytes) -> None:
+@pytest.mark.parametrize("batch_policy", ["fixed", "adaptive"])
+def test_predict_returns_an_imagenet_label(
+    png_image: bytes, batch_policy: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("INFERENCE_BATCH_POLICY", batch_policy)
     with TestClient(app, headers={"Content-Type": "image/png"}) as client:
         response = client.post("/predict", content=png_image)
 

@@ -1,15 +1,21 @@
 import asyncio
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from itertools import count
 from logging import getLogger
 from math import isfinite
 from threading import Condition, Thread
 from time import monotonic
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
-from .config import DEFAULT_BATCHING_TIMEOUT_SECONDS, DEFAULT_MAX_BATCH_SIZE
+from .adaptive import AdaptiveBatching
+from .config import (
+    ADAPTIVE_BATCH_SIZES,
+    DEFAULT_BATCHING_TIMEOUT_SECONDS,
+    DEFAULT_MAX_BATCH_SIZE,
+    AdaptiveSettings,
+)
 
 type Batch = tuple[tuple[int, bytes], ...]
 type BatchResults = dict[int, str | None]
@@ -21,6 +27,15 @@ class Worker(Protocol):
     def exit_diagnostic(self) -> str | None: ...
 
     def close(self) -> None: ...
+
+
+@runtime_checkable
+class TimedWorker(Worker, Protocol):
+    @property
+    def warmup_execution_seconds(self) -> Mapping[int, float]: ...
+
+    @property
+    def last_execution_seconds(self) -> float: ...
 
 
 class QueueFullError(Exception):
@@ -72,6 +87,7 @@ class InferenceScheduler:
         request_timeout_seconds: float,
         max_batch_size: int = DEFAULT_MAX_BATCH_SIZE,
         batching_timeout_seconds: float = DEFAULT_BATCHING_TIMEOUT_SECONDS,
+        adaptive: AdaptiveSettings | None = None,
     ) -> None:
         if not workers:
             raise ValueError("At least one inference worker is required")
@@ -83,6 +99,8 @@ class InferenceScheduler:
             raise ValueError("Maximum batch size must be positive")
         if not isfinite(batching_timeout_seconds) or batching_timeout_seconds <= 0:
             raise ValueError("Batching timeout must be finite and positive")
+        if adaptive and max_batch_size > ADAPTIVE_BATCH_SIZES[-1]:
+            raise ValueError("Maximum batch size cannot exceed 8 in adaptive mode")
 
         self._slots = [_WorkerSlot(worker, index) for index, worker in enumerate(workers)]
         self._queue: deque[_Request] = deque()
@@ -92,6 +110,19 @@ class InferenceScheduler:
         self._request_timeout_seconds = request_timeout_seconds
         self._max_batch_size = max_batch_size
         self._batching_timeout_seconds = batching_timeout_seconds
+        self._adaptive = (
+            AdaptiveBatching(
+                adaptive,
+                min(max_batch_size, queue_capacity),
+                (
+                    worker.warmup_execution_seconds
+                    for worker in workers
+                    if isinstance(worker, TimedWorker)
+                ),
+            )
+            if adaptive is not None
+            else None
+        )
         self._condition = Condition()
         self._closing = False
         self._threads = [
@@ -113,7 +144,10 @@ class InferenceScheduler:
             if self._closing or not any(slot.alive for slot in self._slots):
                 raise WorkerUnavailable("Inference worker pool unavailable")
             now = monotonic()
-            self._dispatch(now)
+            if self._adaptive is None:
+                self._dispatch(now)
+            else:
+                self._discard_expired_queued_requests(now)
             if len(self._queue) >= self._queue_capacity:
                 raise QueueFullError("Inference queue is full")
             request = _Request(
@@ -121,6 +155,8 @@ class InferenceScheduler:
             )
             self._pending[request.request_id] = _PendingResponse(loop, future)
             self._queue.append(request)
+            if self._adaptive is not None:
+                self._adaptive.record_arrival(now)
             self._dispatch(now)
             self._condition.notify_all()
 
@@ -167,7 +203,7 @@ class InferenceScheduler:
                     wait_seconds = _IDLE_EXIT_CHECK_SECONDS
                     if self._queue:
                         wait_seconds = min(
-                            wait_seconds, self._partial_batch_ready_at() - now
+                            wait_seconds, self._batch_ready_at(now) - now
                         )
                     self._condition.wait(timeout=wait_seconds)
                 if self._closing:
@@ -205,6 +241,8 @@ class InferenceScheduler:
                     return
                 for request in active:
                     self._finish(request, label=results[request.request_id])
+                if self._adaptive is not None and isinstance(slot.worker, TimedWorker):
+                    self._adaptive.record_execution(len(batch), slot.worker.last_execution_seconds)
                 slot.batch = ()
                 self._dispatch(monotonic())
 
@@ -213,18 +251,22 @@ class InferenceScheduler:
         for slot in self._slots:
             if not self._queue:
                 return
-            if (
-                len(self._queue) < self._max_batch_size
-                and now < self._partial_batch_ready_at()
-            ):
+            if now < self._batch_ready_at(now):
                 return
             if slot.alive and not slot.batch:
                 size = min(len(self._queue), self._max_batch_size)
                 slot.batch = tuple(self._queue.popleft() for _ in range(size))
                 self._condition.notify_all()
 
-    def _partial_batch_ready_at(self) -> float:
-        return self._queue[0].enqueued_at + self._batching_timeout_seconds
+    def _batch_ready_at(self, now: float) -> float:
+        if len(self._queue) >= self._max_batch_size:
+            return now
+        oldest = self._queue[0]
+        if self._adaptive is not None:
+            return self._adaptive.ready_at(
+                now, len(self._queue), oldest.enqueued_at, oldest.deadline
+            )
+        return oldest.enqueued_at + self._batching_timeout_seconds
 
     def _discard_expired_queued_requests(self, now: float) -> None:
         # A shared timeout makes FIFO order the same as deadline order.
