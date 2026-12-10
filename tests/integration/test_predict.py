@@ -37,18 +37,22 @@ def test_concurrent_predictions_use_multiple_workers(
     png_image: bytes, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("INFERENCE_WORKER_COUNT", "2")
+    red_image = BytesIO()
+    Image.new("RGB", (64, 64), color=(255, 0, 0)).save(red_image, format="PNG")
+    images = [png_image, red_image.getvalue()]
+
     with TestClient(app, headers={"Content-Type": "image/png"}) as client:
         with ThreadPoolExecutor(max_workers=2) as callers:
             responses = list(
                 callers.map(
-                    lambda _: client.post("/predict", content=png_image), range(2)
+                    lambda image: client.post("/predict", content=image), images
                 )
             )
 
     assert [response.status_code for response in responses] == [200, 200]
     assert [response.json() for response in responses] == [
         {"label": "tennis ball"},
-        {"label": "tennis ball"},
+        {"label": "nematode"},
     ]
 
 
