@@ -112,12 +112,18 @@ the trial status endpoint. Replay with `--warmup-seconds` and `--drain-seconds`
 to use fixed windows. Use `--sample-processes` for API and worker CPU and
 memory samples, and `--benchmark-status` for queue depth and worker health.
 
-The report keeps warmup records separate. Measurement throughput counts
-successful completions for measurement requests received before measurement
-ends. Latency and failures for those requests include outcomes resolved in
-drain. Requests still pending at the drain cutoff are classified as
-`drain_timeout`. Scheduled, attempted, and transport send offsets share the
-trial-start clock. Use the attempted offset to diagnose a missed send.
+The report keeps warmup records separate. Measurement throughput counts every
+successful response received during measurement, including responses to warmup
+requests. Latency and failure rates use requests scheduled during measurement,
+including outcomes resolved in drain. The drain summary includes all requests
+that were still outstanding when measurement ended. Requests still pending at
+the drain cutoff are classified as `drain_timeout`.
+
+Monitored trials record when the request headers and full image body finish
+writing. Send tolerance is checked against the body write. Latency starts at
+the header write so it includes the upload. Scheduled, attempted, and transport
+offsets share the trial-start clock. Use the attempted offset to diagnose a
+missed send.
 
 Keep the JSON and service log if a worker exits. A monitored replay reports
 the diagnostic, exits with status 1, and refuses to send new traffic to the

@@ -14,7 +14,7 @@ batch policy. [Issue #7](https://github.com/Justincheng2005/inference-scheduler/
 | Failure-rate limit | 1% of attempted measurement requests |
 | Shared offered rate grid | 15, 25, 35, 45, 60, 75, 90, 100, 125, 150 requests/s |
 | Load generator | One separate host on the same private network for all final trials |
-| Maximum send lag | 50 ms from scheduled send to transport header write, with zero missed sends |
+| Maximum send lag | 50 ms from scheduled send to completion of the image body write, with zero missed sends |
 | Worker counts | 1 and 2 |
 | Shared FIFO capacity | 64 waiting requests |
 | Server request deadline | 500 ms |
@@ -44,15 +44,18 @@ Report the per-trial values and range alongside the median.
 - Replay one open-loop schedule per load shape and seed. Warmup uses the
   bitwise complement of the measurement seed. Burst cycles start with an
   active interval. The configured rate is the mean over complete cycles.
-- Use the measured requests as the cohort. Throughput is the successful cohort
-  completions during measurement divided by its duration. The mean and
-  nearest-rank p95 span successful responses through drain. The failure rate
-  is the sum of non-success outcomes for attempted requests divided by the
-  number of attempted measurement requests. Count rejections, all timeouts,
-  transport errors, and other HTTP failures. Track missed sends independently.
-- Compare scheduled sends to both client submission and HTTP header write
-  completion. The latter includes connection setup and any client-side wait
-  before the write. Late or missing writes, missed sends, and failed health
+- Throughput is all successful completions during measurement divided by its
+  duration, including warmup requests that complete during measurement. The
+  drain summary classifies every request still outstanding at measurement end.
+  For requests scheduled during measurement, calculate mean and nearest-rank
+  p95 latency over successful responses through drain. The failure rate is the
+  fraction of attempted measurement requests that failed. Count rejections,
+  all timeouts, transport errors, and other HTTP failures. Track missed sends
+  independently.
+- Compare scheduled sends to client submission and completion of the full HTTP
+  request body write. The latter includes connection setup, client-side waiting,
+  and the image upload. Measure latency from the header write through receipt
+  of the response. Late or missing writes, missed sends, and failed health
   checks invalidate a trial. A worker exit invalidates the whole
   trial even if surviving workers are still returning predictions. Save the
   JSON and server log, and start a fresh service before retrying.
@@ -146,8 +149,9 @@ configurations. `offered` includes scheduled misses. `drain` counts measurement
 requests classified after the cutoff. The timing medians use successful
 responses received during measurement. Use rows with missed sends to diagnose
 client lag. The initial pilot recorded latency and send lag at client
-submission. The final replay also records HTTP transport writes and uses
-them to check send tolerance and calculate end-to-end latency.
+  submission. Those historical throughput and drain counts use only requests
+  scheduled during measurement. Final trials use the accounting above and
+  record HTTP transport writes for send qualification and latency.
 
 The 120 ms p95 limit leaves headroom above the observed low-rate p95 of up to
 87 ms and excludes the 300–500 ms values seen with saturated queues. All
@@ -197,9 +201,10 @@ The selected fixed cap of 2 with an 8 ms timeout also missed 15 sends in the
 150 requests/s burst trial on loopback. The maximum lag was 60.29 ms and the
 CLI exited with status 1. This run exercised the service-side sampling path,
 which returned 35 complete readings for the API and both workers. A repeat
-with transport tracing captured all 2,339 writes and 34 complete process
-readings. The maximum transport lag was 25.89 ms, while the longest time from
-submission to the write was 18.58 ms. Lag varied across runs on the same host.
+  with transport tracing captured all 2,339 header writes and 34 complete
+  process readings. The maximum header-write lag was 25.89 ms, while the
+  longest time from submission to the header write was 18.58 ms. Lag varied
+  across runs on the same host.
 
 The repeated loopback stalls justify a dedicated load generator for every
 final policy. Keep the 50 ms tolerance to detect those stalls. Before using

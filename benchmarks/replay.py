@@ -38,6 +38,7 @@ class SendResult:
     error: str | None = None
     attempted_at_seconds: float | None = None
     server_timing: str | None = None
+    body_written_at_seconds: float | None = None
 
 
 @dataclass(frozen=True)
@@ -107,6 +108,20 @@ def _is_queue_rejection(response: httpx2.Response) -> bool:
     return response.headers.get("X-Inference-Error") == "queue_full"
 
 
+def send_is_late(
+    scheduled_at: float,
+    observed_at: float,
+    *,
+    warmup_end: float,
+    measurement_end: float,
+    tolerance: float | None,
+) -> bool:
+    window_end = warmup_end if scheduled_at < warmup_end else measurement_end
+    return observed_at >= window_end or (
+        tolerance is not None and observed_at - scheduled_at > tolerance
+    )
+
+
 async def replay(
     client: httpx2.AsyncClient,
     endpoint: str,
@@ -131,10 +146,9 @@ async def replay(
         image_index = entry.image_index
         image = images[image_index]
         attempted_at = clock() - start
-        send_window_end = warmup_seconds if scheduled_at < warmup_seconds else measurement_end
-        if attempted_at >= send_window_end or (
-            send_tolerance_seconds is not None
-            and attempted_at - scheduled_at > send_tolerance_seconds
+        if send_is_late(
+            scheduled_at, attempted_at, warmup_end=warmup_seconds,
+            measurement_end=measurement_end, tolerance=send_tolerance_seconds,
         ):
             return SendResult(
                 scheduled_at, image_index, None, None, "missed",
@@ -142,11 +156,14 @@ async def replay(
             )
 
         sent_at: float | None = None if measure_transport else attempted_at
+        body_written_at: float | None = None
 
         async def trace(event: str, _info: object) -> None:
-            nonlocal sent_at
+            nonlocal sent_at, body_written_at
             if event.endswith(".send_request_headers.complete") and sent_at is None:
                 sent_at = clock() - start
+            elif event.endswith(".send_request_body.complete"):
+                body_written_at = clock() - start
 
         status_code = None
         error = None
@@ -198,7 +215,7 @@ async def replay(
 
         return SendResult(
             scheduled_at, image_index, sent_at, completed_at, outcome,
-            status_code, error, attempted_at, server_timing,
+            status_code, error, attempted_at, server_timing, body_written_at,
         )
 
     tasks: list[asyncio.Task[SendResult]] = []
@@ -218,9 +235,16 @@ async def replay(
     missed = 0
     completed_in_window = 0
     latencies = []
-    for result in sends:
-        if result.completed_at_seconds is not None and result.completed_at_seconds >= measurement_end:
+    for result in results:
+        completed_at = result.completed_at_seconds
+        if completed_at is None:
+            continue
+        if completed_at >= measurement_end:
             drain_outcomes[result.outcome] += 1
+        elif completed_at >= warmup_seconds and result.outcome == "success":
+            completed_in_window += 1
+
+    for result in sends:
         if result.outcome == "missed":
             missed += 1
         elif result.outcome != "success":
@@ -232,8 +256,6 @@ async def replay(
             assert latency_start is not None
             assert result.completed_at_seconds is not None
             latencies.append(result.completed_at_seconds - latency_start)
-            if result.completed_at_seconds < measurement_end:
-                completed_in_window += 1
     latencies.sort()
     return ReplayReport(
         sends=sends,

@@ -9,7 +9,7 @@ from pathlib import Path
 import httpx2
 
 from .monitor import TrialSample, invalid_reasons, monitor_trial
-from .replay import Burst, ReplayReport, ScheduledSend, plan_sends, replay
+from .replay import Burst, ReplayReport, ScheduledSend, plan_sends, replay, send_is_late
 
 
 def positive_number(value: str) -> float:
@@ -72,7 +72,7 @@ async def run(args: argparse.Namespace) -> tuple[ReplayReport | None, list[Trial
                 send_tolerance_seconds=args.send_tolerance_seconds,
                 warmup_seconds=args.warmup_seconds,
                 drain_seconds=args.drain_seconds,
-                measure_transport=True,
+                measure_transport=args.benchmark_status,
             )
 
         samples: list[TrialSample] = []
@@ -133,18 +133,17 @@ def main() -> None:
             )
         late_writes = 0
         missing_writes = 0
+        measurement_end = args.warmup_seconds + args.duration_seconds
         for send in [*report.warmup_sends, *report.sends]:
             if send.outcome == "missed":
                 continue
-            if send.sent_at_seconds is None:
+            if send.sent_at_seconds is None or send.body_written_at_seconds is None:
                 missing_writes += 1
                 continue
-            phase_end = args.warmup_seconds
-            if send.scheduled_at_seconds >= phase_end:
-                phase_end += args.duration_seconds
-            if send.sent_at_seconds >= phase_end or (
-                args.send_tolerance_seconds is not None
-                and send.sent_at_seconds - send.scheduled_at_seconds > args.send_tolerance_seconds
+            if send_is_late(
+                send.scheduled_at_seconds, send.body_written_at_seconds,
+                warmup_end=args.warmup_seconds, measurement_end=measurement_end,
+                tolerance=args.send_tolerance_seconds,
             ):
                 late_writes += 1
         if late_writes or missing_writes:

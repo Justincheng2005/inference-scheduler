@@ -247,7 +247,10 @@ class InferenceScheduler:
             batch = tuple((request.request_id, request.image) for request in active)
             try:
                 execution_seconds = None
-                if isinstance(slot.worker, TimedWorker):
+                needs_timing = self._adaptive is not None or any(
+                    request.timings is not None for request in active
+                )
+                if needs_timing and isinstance(slot.worker, TimedWorker):
                     execution = slot.worker.predict_timed_batch(batch)
                     results = execution.results
                     execution_seconds = execution.execution_seconds
