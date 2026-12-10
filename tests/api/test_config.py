@@ -9,12 +9,16 @@ def test_worker_pool_queue_and_deadline_are_configurable(
     monkeypatch.setenv("INFERENCE_WORKER_COUNT", "3")
     monkeypatch.setenv("INFERENCE_QUEUE_CAPACITY", "17")
     monkeypatch.setenv("INFERENCE_REQUEST_TIMEOUT_SECONDS", "4.5")
+    monkeypatch.setenv("INFERENCE_MAX_BATCH_SIZE", "8")
+    monkeypatch.setenv("INFERENCE_BATCH_TIMEOUT_SECONDS", "0.025")
 
     settings = Settings.from_environment()
 
     assert settings.worker_count == 3
     assert settings.queue_capacity == 17
     assert settings.request_timeout_seconds == 4.5
+    assert settings.max_batch_size == 8
+    assert settings.batch_timeout_seconds == 0.025
 
 
 @pytest.mark.parametrize(
@@ -26,6 +30,10 @@ def test_worker_pool_queue_and_deadline_are_configurable(
         ("INFERENCE_QUEUE_CAPACITY", "many"),
         ("INFERENCE_REQUEST_TIMEOUT_SECONDS", "nan"),
         ("INFERENCE_REQUEST_TIMEOUT_SECONDS", "0"),
+        ("INFERENCE_MAX_BATCH_SIZE", "0"),
+        ("INFERENCE_MAX_BATCH_SIZE", "1.5"),
+        ("INFERENCE_BATCH_TIMEOUT_SECONDS", "inf"),
+        ("INFERENCE_BATCH_TIMEOUT_SECONDS", "0"),
     ],
 )
 def test_invalid_pool_queue_and_deadline_settings_are_rejected(

@@ -11,6 +11,110 @@ from scheduler_service.scheduler import (
 from tests.controlled_worker import ControlledWorker
 
 
+def test_fixed_batch_dispatches_at_size_cap_before_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(scheduler_module, "monotonic", lambda: 100.0)
+
+    async def run() -> None:
+        worker = ControlledWorker()
+        scheduler = InferenceScheduler(
+            [worker],
+            queue_capacity=4,
+            request_timeout_seconds=10,
+            max_batch_size=2,
+            batch_timeout_seconds=5,
+        )
+        try:
+            first = asyncio.create_task(scheduler.predict(b"first"))
+            await asyncio.sleep(0)
+            second = asyncio.create_task(scheduler.predict(b"second"))
+            assert await asyncio.wait_for(asyncio.gather(first, second), 1) == [
+                "first",
+                "second",
+            ]
+            assert worker.seen_batches == [(b"first", b"second")]
+        finally:
+            scheduler.close()
+
+    asyncio.run(run())
+
+
+def test_partial_batch_timeout_uses_the_oldest_original_enqueue_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 100.0
+    monkeypatch.setattr(scheduler_module, "monotonic", lambda: now)
+
+    async def run() -> None:
+        nonlocal now
+        worker = ControlledWorker(blocked_image=b"first")
+        scheduler = InferenceScheduler(
+            [worker],
+            queue_capacity=4,
+            request_timeout_seconds=10,
+            max_batch_size=3,
+            batch_timeout_seconds=5,
+        )
+        try:
+            first = asyncio.create_task(scheduler.predict(b"first"))
+            await asyncio.sleep(0)
+            now = 104.0
+            second = asyncio.create_task(scheduler.predict(b"second"))
+            await asyncio.sleep(0)
+            assert not await asyncio.to_thread(worker.started.wait, 0.05)
+
+            now = 105.0
+            assert await asyncio.to_thread(worker.started.wait, 1)
+            worker.release.set()
+            assert await asyncio.gather(first, second) == ["first", "second"]
+            assert worker.seen_batches == [(b"first", b"second")]
+        finally:
+            scheduler.close()
+
+    asyncio.run(run())
+
+
+def test_expired_partial_batch_dispatches_when_a_busy_worker_finishes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 100.0
+    monkeypatch.setattr(scheduler_module, "monotonic", lambda: now)
+
+    async def run() -> None:
+        nonlocal now
+        worker = ControlledWorker(blocked_image=b"active")
+        scheduler = InferenceScheduler(
+            [worker],
+            queue_capacity=4,
+            request_timeout_seconds=10,
+            max_batch_size=2,
+            batch_timeout_seconds=5,
+        )
+        try:
+            active = asyncio.create_task(scheduler.predict(b"active"))
+            companion = asyncio.create_task(scheduler.predict(b"companion"))
+            assert await asyncio.to_thread(worker.started.wait, 1)
+
+            now = 101.0
+            queued = asyncio.create_task(scheduler.predict(b"queued"))
+            await asyncio.sleep(0)
+            now = 106.0
+            assert worker.seen_batches == [(b"active", b"companion")]
+
+            worker.release.set()
+            assert await asyncio.wait_for(asyncio.gather(active, companion, queued), 1) == [
+                "active",
+                "companion",
+                "queued",
+            ]
+            assert worker.seen_batches == [(b"active", b"companion"), (b"queued",)]
+        finally:
+            scheduler.close()
+
+    asyncio.run(run())
+
+
 def test_concurrent_requests_keep_their_results_when_workers_finish_out_of_order() -> None:
     async def run() -> None:
         slow_worker = ControlledWorker(blocked_image=b"slow")

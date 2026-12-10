@@ -7,6 +7,9 @@ from .config import DEFAULT_STARTUP_TIMEOUT_SECONDS
 
 _READY = b"ready"
 
+type Batch = tuple[tuple[int, bytes], ...]
+type BatchResults = dict[int, str | None]
+
 
 def _serve(connection: Connection) -> None:
     # Load PyTorch and the model only in the child process.
@@ -24,21 +27,29 @@ def _serve(connection: Connection) -> None:
 
         while True:
             try:
-                request_id, encoded_image = connection.recv()
+                batch: Batch = connection.recv()
             except EOFError:
                 return
 
-            try:
-                with Image.open(BytesIO(encoded_image)) as image:
-                    rgb_image = image.convert("RGB")
-            except (OSError, ValueError, Image.DecompressionBombError):
-                connection.send((request_id, None))
-                continue
+            results: BatchResults = {}
+            valid_ids = []
+            inputs = []
+            for request_id, encoded_image in batch:
+                try:
+                    with Image.open(BytesIO(encoded_image)) as image:
+                        rgb_image = image.convert("RGB")
+                except (OSError, ValueError, Image.DecompressionBombError):
+                    results[request_id] = None
+                    continue
+                valid_ids.append(request_id)
+                inputs.append(preprocess(rgb_image))
 
-            inputs = preprocess(rgb_image).unsqueeze(0)
-            with torch.inference_mode():
-                index = int(model(inputs)[0].argmax().item())
-            connection.send((request_id, labels[index]))
+            if inputs:
+                with torch.inference_mode():
+                    indices: list[int] = model(torch.stack(inputs)).argmax(dim=1).tolist()
+                for request_id, index in zip(valid_ids, indices, strict=True):
+                    results[request_id] = labels[index]
+            connection.send(results)
 
 
 class InferenceWorker:
@@ -69,17 +80,17 @@ class InferenceWorker:
             self.close()
             raise
 
-    def predict(self, request_id: int, image: bytes) -> tuple[int, str | None]:
-        # Keep each response paired with its caller on this worker's pipe.
+    def predict_batch(self, batch: Batch) -> BatchResults:
+        # Keep each batch and its results paired on this worker's pipe.
         try:
             with self._request_lock:
-                self._connection.send((request_id, image))
-                response_id, label = self._connection.recv()
+                self._connection.send(batch)
+                results: BatchResults = self._connection.recv()
         except (EOFError, OSError) as error:
             raise RuntimeError(
                 f"Inference worker process {self._process.pid} closed its pipe"
             ) from error
-        return response_id, label
+        return results
 
     def exit_diagnostic(self) -> str | None:
         exitcode = self._process.exitcode

@@ -9,12 +9,13 @@ from threading import Event
 from unittest.mock import patch
 
 import pytest
+import torch
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 
 from scheduler_service import worker as worker_module
 from scheduler_service.api import app
-from scheduler_service.worker import _serve as serve_worker
+from scheduler_service.worker import Batch, _serve as serve_worker
 
 
 @pytest.fixture(autouse=True)
@@ -48,13 +49,13 @@ def _serve_with_blocked_image(
 ) -> None:
     receive = connection.recv
 
-    def receive_with_gate() -> tuple[int, bytes]:
-        request_id, image = receive()
-        if image == blocked_image:
+    def receive_with_gate() -> Batch:
+        batch: Batch = receive()
+        if any(image == blocked_image for _, image in batch):
             started.set()
             if not release.wait(timeout=10):
                 raise TimeoutError("First inference request was not released")
-        return request_id, image
+        return batch
 
     with patch.object(connection, "recv", receive_with_gate):
         serve_worker(connection)
@@ -96,6 +97,55 @@ def test_real_workers_route_predictions_that_finish_out_of_order(
             response = first.result(timeout=5)
             assert response.status_code == 200
             assert response.json() == {"label": "tennis ball"}
+
+
+def _serve_recording_forward_calls(
+    connection: Connection, *, forward_calls: Connection
+) -> None:
+    from torchvision.models.resnet import ResNet  # type: ignore[import-untyped]
+
+    forward = ResNet.forward
+
+    def record_batch_size(model: ResNet, images: torch.Tensor) -> torch.Tensor:
+        forward_calls.send(images.shape[0])
+        return forward(model, images)
+
+    with forward_calls, patch.object(ResNet, "forward", record_batch_size):
+        serve_worker(connection)
+
+
+def test_fixed_batch_uses_one_forward_pass_and_isolates_a_corrupt_image(
+    png_image: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("INFERENCE_MAX_BATCH_SIZE", "3")
+    monkeypatch.setenv("INFERENCE_BATCH_TIMEOUT_SECONDS", "5")
+    red_image = BytesIO()
+    Image.new("RGB", (64, 64), color=(255, 0, 0)).save(red_image, format="PNG")
+    recorded, forward_calls = get_context("spawn").Pipe(duplex=False)
+    with recorded, forward_calls:
+        monkeypatch.setattr(
+            worker_module,
+            "_serve",
+            partial(_serve_recording_forward_calls, forward_calls=forward_calls),
+        )
+        with TestClient(app, headers={"Content-Type": "image/png"}) as client:
+            with ThreadPoolExecutor(max_workers=3) as callers:
+                predictions = [
+                    callers.submit(client.post, "/predict", content=image)
+                    for image in (png_image, b"not an image", red_image.getvalue())
+                ]
+                first, corrupt, third = (
+                    response.result(timeout=5) for response in predictions
+                )
+
+            assert first.status_code == 200
+            assert first.json() == {"label": "tennis ball"}
+            assert corrupt.status_code == 422
+            assert third.status_code == 200
+            assert third.json() == {"label": "nematode"}
+            assert recorded.poll()
+            assert recorded.recv() == 2
+            assert not recorded.poll()
 
 
 @pytest.mark.parametrize("case", ["empty", "non-image", "truncated-png"])

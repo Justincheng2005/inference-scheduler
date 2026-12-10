@@ -38,6 +38,8 @@ def create_app(*, worker_factory: Callable[..., Worker] | None = None) -> FastAP
                 workers,
                 queue_capacity=settings.queue_capacity,
                 request_timeout_seconds=settings.request_timeout_seconds,
+                max_batch_size=settings.max_batch_size,
+                batch_timeout_seconds=settings.batch_timeout_seconds,
             )
             app.state.scheduler = scheduler
             yield
