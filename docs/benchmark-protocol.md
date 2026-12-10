@@ -214,14 +214,50 @@ samples. Retain the same generator for the entire final matrix.
 
 ## Run the final matrix
 
-On the inference host, use the repository's service environment and cached
-ResNet-18 weights. On the separate load host, check out the same revision,
-install `.[benchmark]`, and cache the CIFAR-10 test split. At launch and on
-resume, the runner checks both checkouts for local changes to benchmark and
-service source files and `pyproject.toml`. Keep those files fixed throughout
-the run. Make the inference
-host's private IP and benchmark port reachable from the load host. Set up
-noninteractive SSH from the inference host to the load host before running:
+**TODO: Connect and qualify a separate load-generator host before running the
+held-out matrix.** The final comparison must not use the inference host as its
+own load generator: loopback runs missed sends at the frozen 50 ms tolerance.
+Use two machines on the same private network. The inference host runs the
+service; the load host runs the client and CIFAR-10 data. Permit the load host
+to reach the inference host on the benchmark port (8000 by default), and set
+`SERVICE_IP` to the inference host's private address on both machines.
+
+On the load host, check out the same repository revision as the inference
+host, install the benchmark extra, and cache the CIFAR-10 test split. On the
+inference host, use the repository's service environment and cached ResNet-18
+weights. The matrix runner connects from the inference host to the load host
+with noninteractive SSH, so configure a key for the account that can access
+the checkout and data directory. For example, from the inference host:
+
+```sh
+ssh-keygen -t ed25519 -f ~/.ssh/inference-benchmark -N ''
+ssh-copy-id -i ~/.ssh/inference-benchmark.pub "$LOAD_SSH_TARGET"
+ssh -i ~/.ssh/inference-benchmark "$LOAD_SSH_TARGET" \
+  'hostname && git -C /path/to/inference-scheduler rev-parse HEAD'
+```
+
+If the key is not the default SSH identity, add it to the SSH agent or configure
+the target in `~/.ssh/config` so batch-mode SSH can use it. Keep the service
+port reachable only on the private benchmark network. At launch and on resume,
+the runner checks both checkouts for local changes to benchmark and service
+source files and `pyproject.toml`; keep those files fixed throughout the run.
+Then set the paths and run the qualification first:
+
+```sh
+export SERVICE_IP=192.168.1.20
+export LOAD_SSH_TARGET=benchmark@192.168.1.30
+export LOAD_CHECKOUT=/path/to/inference-scheduler
+export LOAD_CIFAR10_DIR=/path/to/cifar10
+python -m benchmarks.matrix --service-ip "$SERVICE_IP" \
+  --generator "$LOAD_SSH_TARGET" --remote-checkout "$LOAD_CHECKOUT" \
+  --data-dir "$LOAD_CIFAR10_DIR" --qualify-only
+```
+
+The example IPs and paths are placeholders. Qualification runs the fixed
+two-worker policy at 150 requests/s for both workload shapes; inspect the
+retained reports and diagnostics and proceed only when both runs have no missed
+sends and complete process samples. Then run the same command without
+`--qualify-only` to start the held-out matrix:
 
 ```sh
 python -m benchmarks.matrix --service-ip "$SERVICE_IP" \
@@ -239,6 +275,9 @@ valid attempts and retry the first unfinished trial. Keep the same revision, hos
 when resuming. An attempt without a usable queue sample in every stability
 segment is invalid. The runner stops after
 two failed attempts at a trial by default.
+
+**TODO: Run the benchmark test suite and type checks after the final host is
+connected and before treating the results as complete.**
 
 The default output directory is `benchmarks/results/`. Each trial has a
 directory named by worker count, workload, rate, seed, and policy under

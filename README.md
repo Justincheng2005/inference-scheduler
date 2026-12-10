@@ -139,9 +139,12 @@ regenerate the results from saved reports.
 
 <!-- BEGIN FINAL BENCHMARK -->
 
-The final matrix is pending qualification of a separate load-generator host.
-The shared targets are 120 ms end-to-end p95 and a 1% failure rate, with
-stable queue depth in every trial.
+TODO: Connect and qualify a separate load-generator host before running the
+held-out matrix. The [benchmark protocol](docs/benchmark-protocol.md#run-the-final-matrix)
+explains private-network access, noninteractive SSH setup, and the qualification
+command. The shared targets are 120 ms end-to-end p95 and a 1% failure rate,
+with stable queue depth in every trial. Benchmark tests and type checks are
+also still TODO; they were not run during this implementation.
 
 <!-- END FINAL BENCHMARK -->
 
