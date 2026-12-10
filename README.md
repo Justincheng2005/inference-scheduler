@@ -1,7 +1,8 @@
 # Inference Scheduler
 
 The service accepts one encoded image per request and returns the top ImageNet
-label from a pretrained ResNet-18 running in a separate CPU worker process.
+label from a pretrained ResNet-18 running in a pool of CPU worker processes.
+Each worker uses one PyTorch compute thread and handles one request at a time.
 
 ## Run locally
 
@@ -15,10 +16,25 @@ python -m uvicorn scheduler_service.api:app
 ```
 
 The first startup downloads the pretrained weights into the Torch cache and
-waits for the worker to load them. Set `TORCH_HOME` to use a different cache.
-The worker has 300 seconds to download and load the weights. For a slower
+waits for each worker to load them. Set `TORCH_HOME` to use a different cache.
+Each worker has 300 seconds to download and load the weights. For a slower
 connection, set `INFERENCE_WORKER_STARTUP_TIMEOUT_SECONDS` to a larger finite
 positive number before starting the service.
+
+The pool and overload behavior can be configured before startup:
+
+| Setting | Default | Meaning |
+| --- | ---: | --- |
+| `INFERENCE_WORKER_COUNT` | `2` | Number of worker processes |
+| `INFERENCE_QUEUE_CAPACITY` | `100` | Maximum requests waiting for a worker |
+| `INFERENCE_REQUEST_TIMEOUT_SECONDS` | `30` | Shared deadline from admission through inference |
+
+These defaults are starting values for the benchmark pilot. Requests wait in a
+shared FIFO queue when all workers are busy. A full queue returns HTTP 503. A
+request that reaches its deadline returns HTTP 504; queued expired requests are
+removed, and results from already dispatched expired requests are discarded.
+If a worker exits unexpectedly, its active request returns HTTP 503 with a
+diagnostic; other live workers continue serving the queue.
 
 To classify an image, send the encoded file as the request body.
 

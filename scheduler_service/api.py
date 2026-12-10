@@ -1,53 +1,74 @@
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from math import isfinite
-from os import getenv
 from typing import Annotated
 
 from fastapi import Body, FastAPI, HTTPException, Request
 from pydantic import BaseModel
 
-from .worker import DEFAULT_STARTUP_TIMEOUT_SECONDS, InferenceWorker
-
-
-@asynccontextmanager
-async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    setting = "INFERENCE_WORKER_STARTUP_TIMEOUT_SECONDS"
-    error_message = f"{setting} must be a finite positive number"
-    try:
-        startup_timeout_seconds = float(
-            getenv(setting, str(DEFAULT_STARTUP_TIMEOUT_SECONDS))
-        )
-    except ValueError as error:
-        raise ValueError(error_message) from error
-    if not isfinite(startup_timeout_seconds) or startup_timeout_seconds <= 0:
-        raise ValueError(error_message)
-
-    worker = InferenceWorker(startup_timeout_seconds=startup_timeout_seconds)
-    app.state.worker = worker
-    try:
-        yield
-    finally:
-        worker.close()
-
-
-app = FastAPI(lifespan=lifespan)
+from .config import Settings
+from .scheduler import (
+    InferenceScheduler,
+    QueueFullError,
+    RequestDeadlineExceeded,
+    Worker,
+    WorkerUnavailable,
+)
+from .worker import InferenceWorker
 
 
 class Prediction(BaseModel):
     label: str
 
 
-@app.post("/predict")
-def predict(
-    request: Request,
-    image: Annotated[bytes, Body(media_type="application/octet-stream")],
-) -> Prediction:
-    worker: InferenceWorker = request.app.state.worker
-    try:
-        label = worker.predict(image)
-    except (EOFError, OSError) as error:
-        raise HTTPException(503, "Inference worker unavailable") from error
-    if label is None:
-        raise HTTPException(422, "Could not decode the image")
-    return Prediction(label=label)
+def create_app(*, worker_factory: Callable[..., Worker] | None = None) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        settings = Settings.from_environment()
+        factory = worker_factory or InferenceWorker
+        workers: list[Worker] = []
+        scheduler: InferenceScheduler | None = None
+        try:
+            for _ in range(settings.worker_count):
+                workers.append(
+                    factory(
+                        startup_timeout_seconds=settings.worker_startup_timeout_seconds
+                    )
+                )
+            scheduler = InferenceScheduler(
+                workers,
+                queue_capacity=settings.queue_capacity,
+                request_timeout_seconds=settings.request_timeout_seconds,
+            )
+            app.state.scheduler = scheduler
+            yield
+        finally:
+            if scheduler is not None:
+                scheduler.close()
+            else:
+                for worker in workers:
+                    worker.close()
+
+    app = FastAPI(lifespan=lifespan)
+
+    @app.post("/predict")
+    async def predict(
+        request: Request,
+        image: Annotated[bytes, Body(media_type="application/octet-stream")],
+    ) -> Prediction:
+        scheduler: InferenceScheduler = request.app.state.scheduler
+        try:
+            label = await scheduler.predict(image)
+        except QueueFullError as error:
+            raise HTTPException(503, "Inference queue is full") from error
+        except RequestDeadlineExceeded as error:
+            raise HTTPException(504, "Inference request deadline exceeded") from error
+        except WorkerUnavailable as error:
+            raise HTTPException(503, str(error)) from error
+        if label is None:
+            raise HTTPException(422, "Could not decode the image")
+        return Prediction(label=label)
+
+    return app
+
+
+app = create_app()

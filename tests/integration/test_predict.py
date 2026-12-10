@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from multiprocessing import active_children
 from multiprocessing.connection import Connection
@@ -8,6 +9,11 @@ from PIL import Image, ImageDraw
 
 from scheduler_service import worker as worker_module
 from scheduler_service.api import app
+
+
+@pytest.fixture(autouse=True)
+def one_worker_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("INFERENCE_WORKER_COUNT", "1")
 
 
 @pytest.fixture(scope="module")
@@ -25,6 +31,25 @@ def test_predict_returns_an_imagenet_label(png_image: bytes) -> None:
 
     assert response.status_code == 200
     assert response.json() == {"label": "tennis ball"}
+
+
+def test_concurrent_predictions_use_multiple_workers(
+    png_image: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("INFERENCE_WORKER_COUNT", "2")
+    with TestClient(app, headers={"Content-Type": "image/png"}) as client:
+        with ThreadPoolExecutor(max_workers=2) as callers:
+            responses = list(
+                callers.map(
+                    lambda _: client.post("/predict", content=png_image), range(2)
+                )
+            )
+
+    assert [response.status_code for response in responses] == [200, 200]
+    assert [response.json() for response in responses] == [
+        {"label": "tennis ball"},
+        {"label": "tennis ball"},
+    ]
 
 
 @pytest.mark.parametrize("case", ["empty", "non-image", "truncated-png"])
@@ -55,7 +80,8 @@ def test_predict_returns_service_unavailable_after_worker_exit(png_image: bytes)
         response = client.post("/predict", content=png_image)
 
     assert response.status_code == 503
-    assert response.json() == {"detail": "Inference worker unavailable"}
+    assert "exited unexpectedly" in response.json()["detail"]
+    assert "closed its pipe" in response.json()["detail"]
 
 
 @pytest.mark.parametrize("value", ["invalid", "nan", "inf", "0", "-1"])

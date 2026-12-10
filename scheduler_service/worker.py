@@ -24,7 +24,7 @@ def _serve(connection: Connection) -> None:
 
         while True:
             try:
-                encoded_image = connection.recv_bytes()
+                request_id, encoded_image = connection.recv()
             except EOFError:
                 return
 
@@ -32,13 +32,13 @@ def _serve(connection: Connection) -> None:
                 with Image.open(BytesIO(encoded_image)) as image:
                     rgb_image = image.convert("RGB")
             except (OSError, ValueError, Image.DecompressionBombError):
-                connection.send_bytes(b"")  # A request with no prediction.
+                connection.send((request_id, None))
                 continue
 
             inputs = preprocess(rgb_image).unsqueeze(0)
             with torch.inference_mode():
                 index = int(model(inputs)[0].argmax().item())
-            connection.send_bytes(labels[index].encode("utf-8"))
+            connection.send((request_id, labels[index]))
 
 
 class InferenceWorker:
@@ -69,12 +69,21 @@ class InferenceWorker:
             self.close()
             raise
 
-    def predict(self, image: bytes) -> str | None:
-        # Keep each response paired with its caller on the shared pipe.
-        with self._request_lock:
-            self._connection.send_bytes(image)
-            response = self._connection.recv_bytes()
-        return response.decode("utf-8") if response else None
+    def predict(self, request_id: int, image: bytes) -> tuple[int, str | None]:
+        # Keep each response paired with its caller on this worker's pipe.
+        try:
+            with self._request_lock:
+                self._connection.send((request_id, image))
+                response_id, label = self._connection.recv()
+        except (EOFError, OSError) as error:
+            raise RuntimeError(
+                f"Inference worker process {self._process.pid} closed its pipe"
+            ) from error
+        if response_id != request_id:
+            raise RuntimeError(
+                f"Inference worker returned request {response_id} for request {request_id}"
+            )
+        return response_id, label
 
     def close(self) -> None:
         self._connection.close()
