@@ -7,13 +7,16 @@ from multiprocessing.connection import Connection
 from multiprocessing.synchronize import Event as ProcessEvent
 from threading import Event
 from unittest.mock import patch
+from zlib import crc32
 
 import pytest
+import torch
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 
 from scheduler_service import worker as worker_module
 from scheduler_service.api import app
+from scheduler_service.scheduler import Batch
 from scheduler_service.worker import _serve as serve_worker
 
 
@@ -28,6 +31,13 @@ def png_image() -> bytes:
     ImageDraw.Draw(image).ellipse((4, 4, 60, 60), fill="yellow")
     encoded_image = BytesIO()
     image.save(encoded_image, format="PNG")
+    return encoded_image.getvalue()
+
+
+@pytest.fixture(scope="module")
+def red_png_image() -> bytes:
+    encoded_image = BytesIO()
+    Image.new("RGB", (64, 64), color=(255, 0, 0)).save(encoded_image, format="PNG")
     return encoded_image.getvalue()
 
 
@@ -48,24 +58,22 @@ def _serve_with_blocked_image(
 ) -> None:
     receive = connection.recv
 
-    def receive_with_gate() -> tuple[int, bytes]:
-        request_id, image = receive()
-        if image == blocked_image:
+    def receive_with_gate() -> Batch:
+        batch: Batch = receive()
+        if any(image == blocked_image for _, image in batch):
             started.set()
             if not release.wait(timeout=10):
                 raise TimeoutError("First inference request was not released")
-        return request_id, image
+        return batch
 
     with patch.object(connection, "recv", receive_with_gate):
         serve_worker(connection)
 
 
 def test_real_workers_route_predictions_that_finish_out_of_order(
-    png_image: bytes, monkeypatch: pytest.MonkeyPatch
+    png_image: bytes, red_png_image: bytes, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("INFERENCE_WORKER_COUNT", "2")
-    red_image = BytesIO()
-    Image.new("RGB", (64, 64), color=(255, 0, 0)).save(red_image, format="PNG")
     context = get_context("spawn")
     started = context.Event()
     release = context.Event()
@@ -86,7 +94,7 @@ def test_real_workers_route_predictions_that_finish_out_of_order(
             try:
                 assert started.wait(timeout=5)
                 second = callers.submit(
-                    client.post, "/predict", content=red_image.getvalue()
+                    client.post, "/predict", content=red_png_image
                 ).result(timeout=5)
                 assert second.status_code == 200
                 assert second.json() == {"label": "nematode"}
@@ -96,6 +104,81 @@ def test_real_workers_route_predictions_that_finish_out_of_order(
             response = first.result(timeout=5)
             assert response.status_code == 200
             assert response.json() == {"label": "tennis ball"}
+
+
+_UNSUPPORTED_IMAGE = b"image with unsupported pixel format"
+
+
+def _serve_recording_forward_calls(
+    connection: Connection, *, forward_calls: Connection
+) -> None:
+    from torchvision.models.resnet import ResNet  # type: ignore[import-untyped]
+
+    forward = ResNet.forward
+    open_image = Image.open
+
+    def record_batch_size(model: ResNet, images: torch.Tensor) -> torch.Tensor:
+        forward_calls.send(images.shape[0])
+        return forward(model, images)
+
+    def open_with_unsupported_format(image: BytesIO) -> Image.Image:
+        if image.getvalue() == _UNSUPPORTED_IMAGE:
+            raise NotImplementedError("Unsupported image pixel format")
+        return open_image(image)
+
+    with (
+        forward_calls,
+        patch.object(ResNet, "forward", record_batch_size),
+        patch.object(Image, "open", open_with_unsupported_format),
+    ):
+        serve_worker(connection)
+
+
+@pytest.mark.parametrize(
+    "corruption", ["unrecognized", "invalid-png-chunk", "unsupported-pixel-format"]
+)
+def test_fixed_batch_uses_one_forward_pass_and_isolates_a_corrupt_image(
+    png_image: bytes,
+    red_png_image: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+    corruption: str,
+) -> None:
+    monkeypatch.setenv("INFERENCE_MAX_BATCH_SIZE", "3")
+    monkeypatch.setenv("INFERENCE_BATCH_TIMEOUT_SECONDS", "5")
+    corrupt_image = b"not an image"
+    if corruption == "invalid-png-chunk":
+        # Keep the PNG header and supply an empty IDAT followed by an invalid chunk.
+        # Pillow opens the image, then encounters the invalid chunk during decoding.
+        header = png_image[:33]
+        empty_idat = b"\x00" * 4 + b"IDAT" + crc32(b"IDAT").to_bytes(4, "big")
+        corrupt_image = header + empty_idat + b"\x00" * 4 + b"!!!!"
+    elif corruption == "unsupported-pixel-format":
+        corrupt_image = _UNSUPPORTED_IMAGE
+    recorded, forward_calls = get_context("spawn").Pipe(duplex=False)
+    with recorded, forward_calls:
+        monkeypatch.setattr(
+            worker_module,
+            "_serve",
+            partial(_serve_recording_forward_calls, forward_calls=forward_calls),
+        )
+        with TestClient(app, headers={"Content-Type": "image/png"}) as client:
+            with ThreadPoolExecutor(max_workers=3) as callers:
+                predictions = [
+                    callers.submit(client.post, "/predict", content=image)
+                    for image in (png_image, corrupt_image, red_png_image)
+                ]
+                first, corrupt, third = (
+                    response.result(timeout=5) for response in predictions
+                )
+
+            assert first.status_code == 200
+            assert first.json() == {"label": "tennis ball"}
+            assert corrupt.status_code == 422
+            assert third.status_code == 200
+            assert third.json() == {"label": "nematode"}
+            assert recorded.poll()
+            assert recorded.recv() == 2
+            assert not recorded.poll()
 
 
 @pytest.mark.parametrize("case", ["empty", "non-image", "truncated-png"])

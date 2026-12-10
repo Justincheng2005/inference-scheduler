@@ -4,13 +4,19 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import count
 from logging import getLogger
+from math import isfinite
 from threading import Condition, Thread
 from time import monotonic
 from typing import Protocol
 
+from .config import DEFAULT_BATCHING_TIMEOUT_SECONDS, DEFAULT_MAX_BATCH_SIZE
+
+type Batch = tuple[tuple[int, bytes], ...]
+type BatchResults = dict[int, str | None]
+
 
 class Worker(Protocol):
-    def predict(self, request_id: int, image: bytes) -> tuple[int, str | None]: ...
+    def predict_batch(self, batch: Batch) -> BatchResults: ...
 
     def exit_diagnostic(self) -> str | None: ...
 
@@ -37,6 +43,7 @@ _IDLE_EXIT_CHECK_SECONDS = 0.1
 class _Request:
     request_id: int
     image: bytes
+    enqueued_at: float
     deadline: float
 
 
@@ -50,13 +57,12 @@ class _PendingResponse:
 class _WorkerSlot:
     worker: Worker
     index: int
-    busy: bool = False
     alive: bool = True
-    request: _Request | None = None
+    batch: tuple[_Request, ...] = ()
 
 
 class InferenceScheduler:
-    """Dispatch individual requests from a bounded FIFO queue to worker processes."""
+    """Dispatch batches from a bounded FIFO queue to worker processes."""
 
     def __init__(
         self,
@@ -64,6 +70,8 @@ class InferenceScheduler:
         *,
         queue_capacity: int,
         request_timeout_seconds: float,
+        max_batch_size: int = DEFAULT_MAX_BATCH_SIZE,
+        batching_timeout_seconds: float = DEFAULT_BATCHING_TIMEOUT_SECONDS,
     ) -> None:
         if not workers:
             raise ValueError("At least one inference worker is required")
@@ -71,6 +79,10 @@ class InferenceScheduler:
             raise ValueError("Queue capacity must be positive")
         if request_timeout_seconds <= 0:
             raise ValueError("Request timeout must be positive")
+        if max_batch_size <= 0:
+            raise ValueError("Maximum batch size must be positive")
+        if not isfinite(batching_timeout_seconds) or batching_timeout_seconds <= 0:
+            raise ValueError("Batching timeout must be finite and positive")
 
         self._slots = [_WorkerSlot(worker, index) for index, worker in enumerate(workers)]
         self._queue: deque[_Request] = deque()
@@ -78,6 +90,8 @@ class InferenceScheduler:
         self._request_ids = count(1)
         self._queue_capacity = queue_capacity
         self._request_timeout_seconds = request_timeout_seconds
+        self._max_batch_size = max_batch_size
+        self._batching_timeout_seconds = batching_timeout_seconds
         self._condition = Condition()
         self._closing = False
         self._threads = [
@@ -99,21 +113,15 @@ class InferenceScheduler:
             if self._closing or not any(slot.alive for slot in self._slots):
                 raise WorkerUnavailable("Inference worker pool unavailable")
             now = monotonic()
-            self._discard_expired_queued_requests(now)
-            idle_slot = next(
-                (slot for slot in self._slots if slot.alive and not slot.busy), None
-            )
-            if idle_slot is None and len(self._queue) >= self._queue_capacity:
+            self._dispatch(now)
+            if len(self._queue) >= self._queue_capacity:
                 raise QueueFullError("Inference queue is full")
             request = _Request(
-                next(self._request_ids), image, now + self._request_timeout_seconds
+                next(self._request_ids), image, now, now + self._request_timeout_seconds
             )
             self._pending[request.request_id] = _PendingResponse(loop, future)
-            if idle_slot is None:
-                self._queue.append(request)
-            else:
-                idle_slot.busy = True
-                idle_slot.request = request
+            self._queue.append(request)
+            self._dispatch(now)
             self._condition.notify_all()
 
         try:
@@ -142,7 +150,7 @@ class InferenceScheduler:
     def _serve(self, slot: _WorkerSlot) -> None:
         while True:
             with self._condition:
-                while slot.request is None and not self._closing:
+                while not slot.batch and not self._closing:
                     diagnostic = slot.worker.exit_diagnostic()
                     if diagnostic is not None:
                         logger.error(
@@ -152,49 +160,71 @@ class InferenceScheduler:
                         )
                         self._worker_failed(slot)
                         return
-                    self._condition.wait_for(
-                        lambda: slot.request is not None or self._closing,
-                        timeout=_IDLE_EXIT_CHECK_SECONDS,
-                    )
+                    now = monotonic()
+                    self._dispatch(now)
+                    if slot.batch:
+                        break
+                    wait_seconds = _IDLE_EXIT_CHECK_SECONDS
+                    if self._queue:
+                        wait_seconds = min(
+                            wait_seconds, self._partial_batch_ready_at() - now
+                        )
+                    self._condition.wait(timeout=wait_seconds)
                 if self._closing:
                     return
-                request = slot.request
-                assert request is not None
-                slot.request = None
-                if (
-                    request.request_id not in self._pending
-                    or request.deadline <= monotonic()
-                ):
-                    self._finish(request)
-                    self._assign_next_request(slot)
+                now = monotonic()
+                active = []
+                for request in slot.batch:
+                    if request.request_id in self._pending and request.deadline > now:
+                        active.append(request)
+                    else:
+                        self._finish(request)
+                if not active:
+                    slot.batch = ()
+                    self._dispatch(now)
                     continue
 
+            batch = tuple((request.request_id, request.image) for request in active)
             try:
-                response_id, label = slot.worker.predict(request.request_id, request.image)
-                if response_id != request.request_id:
-                    raise RuntimeError(
-                        f"Worker returned request {response_id} for request {request.request_id}"
-                    )
+                results = slot.worker.predict_batch(batch)
+                if results.keys() != {request_id for request_id, _ in batch}:
+                    raise RuntimeError("Worker returned results for mismatched request IDs")
             except Exception as error:
                 diagnostic = f"Inference worker {slot.index} exited unexpectedly: {error}"
                 with self._condition:
                     if self._closing:
                         return
                     logger.exception(diagnostic)
-                    self._finish(request, error=WorkerUnavailable(diagnostic))
+                    for request in active:
+                        self._finish(request, error=WorkerUnavailable(diagnostic))
                     self._worker_failed(slot)
                 return
 
             with self._condition:
                 if self._closing:
                     return
-                self._finish(request, label=label)
-                self._assign_next_request(slot)
+                for request in active:
+                    self._finish(request, label=results[request.request_id])
+                slot.batch = ()
+                self._dispatch(monotonic())
 
-    def _assign_next_request(self, slot: _WorkerSlot) -> None:
-        self._discard_expired_queued_requests(monotonic())
-        slot.request = self._queue.popleft() if self._queue else None
-        slot.busy = slot.request is not None
+    def _dispatch(self, now: float) -> None:
+        self._discard_expired_queued_requests(now)
+        for slot in self._slots:
+            if not self._queue:
+                return
+            if (
+                len(self._queue) < self._max_batch_size
+                and now < self._partial_batch_ready_at()
+            ):
+                return
+            if slot.alive and not slot.batch:
+                size = min(len(self._queue), self._max_batch_size)
+                slot.batch = tuple(self._queue.popleft() for _ in range(size))
+                self._condition.notify_all()
+
+    def _partial_batch_ready_at(self) -> float:
+        return self._queue[0].enqueued_at + self._batching_timeout_seconds
 
     def _discard_expired_queued_requests(self, now: float) -> None:
         # A shared timeout makes FIFO order the same as deadline order.
@@ -203,7 +233,7 @@ class InferenceScheduler:
 
     def _worker_failed(self, failed_slot: _WorkerSlot) -> None:
         failed_slot.alive = False
-        failed_slot.busy = False
+        failed_slot.batch = ()
         if any(slot.alive for slot in self._slots):
             return
         while self._queue:
@@ -234,6 +264,7 @@ class InferenceScheduler:
             self._queue = deque(
                 request for request in self._queue if request.request_id != request_id
             )
+            self._condition.notify_all()
 
 
 def _set_future_result(future: asyncio.Future[str | None], result: str | None) -> None:
