@@ -1,4 +1,4 @@
-from benchmarks.replay import plan_sends
+from benchmarks.replay import Burst, plan_sends
 
 
 def test_seed_repeats_the_arrivals_and_shuffled_image_order() -> None:
@@ -20,7 +20,11 @@ def test_seed_repeats_the_arrivals_and_shuffled_image_order() -> None:
 
 def test_bursty_replay_only_schedules_arrivals_in_active_windows() -> None:
     schedule = plan_sends(
-        rate=100, duration_seconds=2, seed=41, image_count=10, burst=(0.1, 0.4)
+        rate=100,
+        duration_seconds=2,
+        seed=41,
+        image_count=10,
+        burst=Burst(on_seconds=0.1, off_seconds=0.4),
     )
 
     for start in (0, 0.5, 1, 1.5):

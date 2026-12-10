@@ -8,7 +8,7 @@ from pathlib import Path
 
 import httpx2
 
-from .replay import ReplayReport, plan_sends, replay
+from .replay import Burst, ReplayReport, plan_sends, replay
 
 
 def positive_number(value: str) -> float:
@@ -34,7 +34,8 @@ async def run(args: argparse.Namespace) -> ReplayReport:
         duration_seconds=args.duration_seconds,
         seed=args.seed,
         image_count=len(dataset),
-        burst=tuple(args.burst) if args.burst is not None else None,
+        burst=(Burst(on_seconds=args.burst[0], off_seconds=args.burst[1])
+               if args.burst is not None else None),
     )
 
     images = {}

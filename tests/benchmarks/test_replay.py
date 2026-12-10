@@ -49,7 +49,11 @@ def test_replay_reports_rejections_server_timeouts_and_a_client_deadline() -> No
             if request.content == b"slow":
                 await asyncio.Event().wait()
             if request.content == b"queue-full":
-                return httpx2.Response(503, json={"detail": "Inference queue is full"})
+                return httpx2.Response(
+                    503,
+                    json={"detail": "Inference queue is full"},
+                    headers={"X-Inference-Error": "queue_full"},
+                )
             if request.content == b"worker-unavailable":
                 return httpx2.Response(503, json={"detail": "Inference worker exited"})
             return httpx2.Response(int(request.content), text="server diagnostic")

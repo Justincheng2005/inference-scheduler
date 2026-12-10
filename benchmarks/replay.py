@@ -22,6 +22,12 @@ class ScheduledSend:
 
 
 @dataclass(frozen=True)
+class Burst:
+    on_seconds: float
+    off_seconds: float
+
+
+@dataclass(frozen=True)
 class SendResult:
     scheduled_at_seconds: float
     image_index: int
@@ -49,7 +55,7 @@ def plan_sends(
     duration_seconds: float,
     seed: int,
     image_count: int,
-    burst: tuple[float, float] | None = None,
+    burst: Burst | None = None,
 ) -> tuple[ScheduledSend, ...]:
     """Generate Poisson arrivals and cycle through shuffled CIFAR-10 indices."""
     if not isfinite(rate) or rate <= 0:
@@ -61,8 +67,9 @@ def plan_sends(
 
     active_rate = rate
     if burst is not None:
-        on, off = burst
-        if any(not isfinite(length) or length <= 0 for length in burst):
+        on = burst.on_seconds
+        off = burst.off_seconds
+        if any(not isfinite(length) or length <= 0 for length in (on, off)):
             raise ValueError("burst on and off durations must be finite and positive")
         active_rate = rate * ((on + off) / on)
         if not isfinite(active_rate):
@@ -92,11 +99,7 @@ def plan_sends(
 
 
 def _is_queue_rejection(response: httpx2.Response) -> bool:
-    try:
-        body = response.json()
-    except ValueError:
-        return False
-    return isinstance(body, dict) and body.get("detail") == "Inference queue is full"
+    return response.headers.get("X-Inference-Error") == "queue_full"
 
 
 async def replay(

@@ -61,7 +61,11 @@ def create_app(*, worker_factory: Callable[..., Worker] | None = None) -> FastAP
         try:
             label = await scheduler.predict(image)
         except QueueFullError as error:
-            raise HTTPException(503, "Inference queue is full") from error
+            raise HTTPException(
+                503,
+                "Inference queue is full",
+                headers={"X-Inference-Error": "queue_full"},
+            ) from error
         except RequestDeadlineExceeded as error:
             raise HTTPException(504, "Inference request deadline exceeded") from error
         except WorkerUnavailable as error:
