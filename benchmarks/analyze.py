@@ -11,7 +11,7 @@ from typing import Any
 
 from .matrix import (
     DURATION, FAILURE_LIMIT_PCT, P95_LIMIT_MS, POLICIES, QUEUE_CAPACITY,
-    RATES, RESULTS, SEEDS, WARMUP, WORKERS, WORKLOADS, read_report, trial_path,
+    RATES, RESULTS, SEEDS, WARMUP, WORKERS, WORKLOADS, backlog_segments, read_report, trial_path,
 )
 
 
@@ -62,21 +62,17 @@ def analyze_trial(path: Path, root: Path, workload: str, seed: int) -> Trial:
             api["rss_kib"] / 1024, sum(item["rss_kib"] for item in workers) / 1024,
         ))
 
+    segments = [
+        [sample.depth for sample in queue if begin <= sample.start and sample.end <= end]
+        for begin, end in backlog_segments(workload)
+    ]
     if workload == "steady":
-        thirds = [
-            [sample.depth for sample in queue if begin <= sample.start and sample.end <= end]
-            for begin, end in [(0, 4), (4, 8), (8, 12)]
-        ]
         backlog_met = (
-            all(depths and min(depths) < QUEUE_CAPACITY / 2 for depths in thirds)
-            and median(thirds[-1]) <= median(thirds[0]) + 2
+            all(depths and min(depths) < QUEUE_CAPACITY / 2 for depths in segments)
+            and median(segments[-1]) <= median(segments[0]) + 2
         )
     else:
-        backlog_met = all(
-            any(quiet <= sample.start and sample.end <= quiet + 1 and sample.depth <= 2
-                for sample in queue)
-            for quiet in range(1, DURATION, 2)
-        )
+        backlog_met = all(depths and min(depths) <= 2 for depths in segments)
 
     timings: dict[str, list[float]] = {"queue": [], "worker": []}
     for send in report["sends"]:
@@ -227,7 +223,11 @@ def main() -> None:
     if not args.csv_only:
         from .figures import render
 
-        render(args.results, groups)
+        passing = {
+            (row["policy"], row["workload"], row["workers"], row["offered_rate_rps"])
+            for row in rows if row["passed"] is True
+        }
+        render(args.results, groups, passing)
     if args.readme:
         if len(rows) != len(POLICIES) * len(WORKLOADS) * len(WORKERS) * len(RATES) or any(
             row["passed"] == "incomplete" for row in rows

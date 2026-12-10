@@ -1,6 +1,7 @@
 """Run the frozen final benchmark matrix from the inference host."""
 
 import argparse
+import fcntl
 import gzip
 from http.client import HTTPConnection
 from ipaddress import IPv4Address
@@ -10,9 +11,11 @@ from pathlib import Path
 import platform
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
+from types import FrameType
 from typing import Any
 
 
@@ -66,6 +69,19 @@ def startup(host: str, port: int, process: subprocess.Popen[bytes]) -> str:
     raise RuntimeError("Service did not become ready. See service.log.")
 
 
+def backlog_segments(workload: str) -> list[tuple[float, float]]:
+    if workload == "steady":
+        third = DURATION / 3
+        return [(index * third, (index + 1) * third) for index in range(3)]
+    return [(quiet, quiet + 1) for quiet in range(1, DURATION, 2)]
+
+
+def write_status(path: Path, data: dict[str, Any]) -> None:
+    pending = path.with_suffix(".tmp")
+    pending.write_text(json.dumps(data, indent=2) + "\n")
+    pending.replace(path)
+
+
 def read_report(path: Path) -> dict[str, Any]:
     with gzip.open(path, "rt", encoding="utf-8") as stream:
         report: dict[str, Any] = json.load(stream)
@@ -111,7 +127,7 @@ def run_trial(
             with (attempt / "service.log").open("wb") as log:
                 process = subprocess.Popen(
                     [sys.executable, "-m", "uvicorn", "scheduler_service.api:app",
-                     "--host", args.service_ip, "--port", str(args.port), "--no-access-log"],
+                     "--host", args.service_ip, "--port", str(args.port), "--workers", "1", "--no-access-log"],
                     env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
                 )
                 try:
@@ -136,6 +152,15 @@ def run_trial(
                         for sample in samples
                     ):
                         reasons.append("Incomplete process samples or unexpected service identity")
+                    if not reasons:
+                        measurement_start = report["started_monotonic"] + WARMUP
+                        for begin, end in backlog_segments(workload):
+                            if not any(
+                                measurement_start + begin <= sample["monotonic_seconds"]
+                                <= sample["status_received_monotonic_seconds"] <= measurement_start + end
+                                for sample in samples
+                            ):
+                                reasons.append(f"No queue sample within measurement seconds {begin:g}–{end:g}")
                     with raw.open("rb") as source, gzip.open(attempt / "trial.json.gz", "wb") as output:
                         shutil.copyfileobj(source, output)
                     raw.unlink()
@@ -145,18 +170,18 @@ def run_trial(
                         try:
                             process.wait(timeout=20)
                         except subprocess.TimeoutExpired:
-                            import signal
-
                             os.killpg(process.pid, signal.SIGKILL)
                             process.wait()
         except (OSError, ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as error:
             reasons.append(str(error))
-        (attempt / "status.json").write_text(
-            json.dumps({"valid": not reasons, "reasons": reasons}, indent=2) + "\n"
-        )
+        write_status(attempt / "status.json", {"valid": not reasons, "reasons": reasons})
         if not reasons:
             return True
     return False
+
+
+def terminate(signum: int, _frame: FrameType | None) -> None:
+    raise SystemExit(128 + signum)
 
 
 def main() -> None:
@@ -177,22 +202,44 @@ def main() -> None:
     if args.attempts < 1:
         parser.error("--attempts must be positive")
 
-    generator_host = subprocess.check_output(
-        ["ssh", "-o", "BatchMode=yes", "--", args.generator, "hostname"],
-        text=True, timeout=20,
-    ).strip()
-    if generator_host.casefold() == platform.node().casefold():
-        parser.error("The inference and load-generator hosts must be separate")
     args.results.mkdir(parents=True, exist_ok=True)
+    lock = os.open(args.results, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            parser.error("A matrix process is already writing to this results directory")
+        signal.signal(signal.SIGTERM, terminate)
+        signal.signal(signal.SIGHUP, terminate)
+        run_matrix(args)
+    finally:
+        os.close(lock)
+
+
+def run_matrix(args: argparse.Namespace) -> None:
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    remote_checkout = shlex.quote(args.remote_checkout)
+    generator_host, generator_revision = subprocess.check_output(
+        ["ssh", "-o", "BatchMode=yes", "--", args.generator,
+         f"cd {remote_checkout} && hostname && git rev-parse HEAD"],
+        text=True, timeout=20,
+    ).splitlines()
+    if generator_host.casefold() == platform.node().casefold():
+        raise SystemExit("The inference and load-generator hosts must be separate")
+    if generator_revision != revision:
+        raise SystemExit("The inference and load-generator checkouts must be at the same revision")
     manifest = args.results / "hosts.json"
     hosts = {
         "inference_host": platform.node(), "inference_platform": platform.platform(),
-        "service_ip": args.service_ip, "generator_host": generator_host,
+        "revision": revision, "service_ip": args.service_ip, "port": args.port,
+        "generator_host": generator_host, "generator_checkout": args.remote_checkout,
+        "generator_python": args.remote_python, "generator_data_dir": args.data_dir,
         "generator_ssh_target": args.generator,
     }
     if manifest.exists() and json.loads(manifest.read_text()) != hosts:
-        parser.error("Use the same hosts for all trials in this results directory")
-    manifest.write_text(json.dumps(hosts, indent=2) + "\n")
+        raise SystemExit("Use the same revision, hosts, and paths for all trials in this results directory")
+    if not manifest.exists():
+        write_status(manifest, hosts)
 
     def execute(policy: str, workload: str, workers: int, rate: int, seed: int) -> None:
         directory = trial_path(args.results, policy, workload, workers, rate, seed)

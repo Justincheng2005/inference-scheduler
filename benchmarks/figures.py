@@ -1,7 +1,10 @@
 """Figures for the frozen policy comparison."""
 
+from __future__ import annotations
+
 from pathlib import Path
 from statistics import median
+from typing import TYPE_CHECKING
 
 import matplotlib  # type: ignore[import-untyped,import-not-found]
 
@@ -9,14 +12,18 @@ matplotlib.use("Agg")
 
 from matplotlib import pyplot as plt  # type: ignore[import-untyped,import-not-found]
 
-from .analyze import Trial, criteria
 from .matrix import (
     DURATION, FAILURE_LIMIT_PCT, P95_LIMIT_MS, POLICIES, QUEUE_CAPACITY,
-    SEEDS, WORKERS, WORKLOADS,
+    WORKERS, WORKLOADS,
 )
 
 
+if TYPE_CHECKING:
+    from .analyze import Trial
+
+
 COLORS = dict(zip(POLICIES, ("#334155", "#175cd3", "#a32f40"), strict=True))
+MARKERS = dict(zip(POLICIES, ("o", "s", "^"), strict=True))
 MATCHED_RATE = 100
 
 
@@ -26,7 +33,11 @@ def save(figure, output: Path) -> None:
     plt.close(figure)
 
 
-def render(root: Path, groups: dict[tuple[str, str, int, int], list[Trial]]) -> None:
+def render(
+    root: Path,
+    groups: dict[tuple[str, str, int, int], list[Trial]],
+    passing: set[tuple[str, str, int, int]],
+) -> None:
     figure, axes = plt.subplots(4, 3, figsize=(15, 9), sharex=True)
     figure.suptitle("CPU inference under steady and bursty demand", fontsize=22, y=0.98)
     figure.subplots_adjust(left=0.11, bottom=0.14, top=0.87, right=0.98, hspace=0.25, wspace=0.23)
@@ -35,12 +46,19 @@ def render(root: Path, groups: dict[tuple[str, str, int, int], list[Trial]]) -> 
         ("p95_latency_ms", "End-to-end p95 (ms)", P95_LIMIT_MS),
         ("failure_pct", "Request failures (%)", FAILURE_LIMIT_PCT),
     )
+    upper_limits = {}
+    for metric, _, limit in plotted_metrics:
+        upper = max(
+            (value for trials in groups.values() for trial in trials
+             if (value := trial.metrics[metric]) is not None),
+            default=0,
+        )
+        upper_limits[metric] = max(1, limit or 0, upper) * 1.08
     for index, (workers, workload) in enumerate(
         (workers, workload) for workers in WORKERS for workload in WORKLOADS
     ):
         for column, (metric, title, limit) in enumerate(plotted_metrics):
             axis = axes[index, column]
-            axis.set_ylim(bottom=0)
             axis.grid(axis="y", color="#e2e8f0")
             axis.set_axisbelow(True)
             if index == 0:
@@ -49,7 +67,7 @@ def render(root: Path, groups: dict[tuple[str, str, int, int], list[Trial]]) -> 
                 axis.set_ylabel(f"{workers} {'worker' if workers == 1 else 'workers'}\n{workload.capitalize()}")
             if limit is not None:
                 axis.axhline(limit, color="#151515", linestyle="--", linewidth=1)
-            for policy in POLICIES:
+            for policy_index, policy in enumerate(POLICIES):
                 for (group_policy, shape, count, rate), trials in groups.items():
                     if (group_policy, shape, count) != (policy, workload, workers):
                         continue
@@ -57,23 +75,24 @@ def render(root: Path, groups: dict[tuple[str, str, int, int], list[Trial]]) -> 
                     if not values:
                         continue
                     center = median(values)
-                    passed = len(trials) == len(SEEDS) and all(all(criteria(trial)) for trial in trials)
+                    passed = (policy, workload, workers, rate) in passing
                     axis.errorbar(
-                        rate, center, yerr=[[center - min(values)], [max(values) - center]],
-                        fmt="o", markersize=4, capsize=2, color=COLORS[policy],
+                        rate + (policy_index - 1) * 1.25, center, yerr=[[center - min(values)], [max(values) - center]],
+                        fmt=MARKERS[policy], markersize=4, capsize=2, color=COLORS[policy],
                         markerfacecolor=COLORS[policy] if passed else "white",
                     )
+            axis.set_ylim(0, upper_limits[metric])
             if index == len(axes) - 1:
                 axis.set_xlabel("Mean offered rate (req/s)")
     handles = [
-        axes[0, 0].plot([], [], marker="o", color=COLORS[policy], label=policy.capitalize())[0]
+        axes[0, 0].plot([], [], marker=MARKERS[policy], color=COLORS[policy], label=policy.capitalize())[0]
         for policy in POLICIES
     ]
     figure.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0.94), ncols=3, frameon=False)
     figure.text(
         0.5, 0.045,
         f"Median and range of valid trials. Filled markers pass all criteria in every trial. "
-        f"Dashed lines mark {P95_LIMIT_MS} ms and {FAILURE_LIMIT_PCT}%.",
+        f"Dashed lines mark {P95_LIMIT_MS} ms and {FAILURE_LIMIT_PCT}%. Markers are offset for legibility.",
         ha="center", fontsize=11,
     )
     save(figure, root / "policy-comparison")

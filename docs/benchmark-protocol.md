@@ -232,7 +232,9 @@ batching with two workers using seed 72, in both workload shapes. Use
 service instances, plus retries. Allow at least 102 minutes of replay time
 plus service startup and client preparation. Run one matrix process per
 results directory. Rerun the same command after an interruption to preserve
-valid attempts and retry the first unfinished trial. The runner stops after
+valid attempts and retry the first unfinished trial. Keep the same revision, hosts, and paths
+when resuming. An attempt without a usable queue sample in every stability
+segment is invalid. The runner stops after
 two failed attempts at a trial by default.
 
 The default output directory is `benchmarks/results/`. Each trial has a
