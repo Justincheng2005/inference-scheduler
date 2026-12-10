@@ -211,3 +211,64 @@ final policy. Keep the 50 ms tolerance to detect those stalls. Before using
 the held-out seeds, qualify the separate generator with seed 72 at the top
 grid rate in both shapes and verify zero missed sends and complete process
 samples. Retain the same generator for the entire final matrix.
+
+## Run the final matrix
+
+On the inference host, use the repository's service environment and cached
+ResNet-18 weights. On the separate load host, check out the same revision,
+install `.[benchmark]`, and cache the CIFAR-10 test split. At launch and on
+resume, the runner checks both checkouts for local changes to benchmark and
+service source files and `pyproject.toml`. Keep those files fixed throughout
+the run. Make the inference
+host's private IP and benchmark port reachable from the load host. Set up
+noninteractive SSH from the inference host to the load host before running:
+
+```sh
+python -m benchmarks.matrix --service-ip "$SERVICE_IP" \
+  --generator "$LOAD_SSH_TARGET" --remote-checkout "$LOAD_CHECKOUT" \
+  --data-dir "$LOAD_CIFAR10_DIR"
+```
+
+The runner first qualifies the generator at 150 requests/s against fixed
+batching with two workers using seed 72, in both workload shapes. Use
+`--qualify-only` to stop after these checks. The main run starts 360 independent
+service instances, plus retries. Allow at least 102 minutes of replay time
+plus service startup and client preparation. Run one matrix process per
+results directory. Rerun the same command after an interruption to preserve
+valid attempts and retry the first unfinished trial. Keep the same revision, hosts, and paths
+when resuming. An attempt without a usable queue sample in every stability
+segment is invalid. The runner stops after
+two failed attempts at a trial by default.
+
+The default output directory is `benchmarks/results/`. Each trial has a
+directory named by worker count, workload, rate, seed, and policy under
+`trials/`. Generator qualification reports use `qualification/`. Every
+`attempt-*` directory keeps the service log, client stderr when invoked,
+and `status.json` with its validity and diagnostics. Interrupted attempts
+remain invalid and are retried on resume. Reports are compressed
+as `trial.json.gz`. If the client cannot produce a JSON report, any partial
+response is retained as `client.stdout`. `hosts.json` identifies the inference
+and load hosts used across the matrix.
+
+## Regenerate the summary and figures
+
+```sh
+python -m pip install -e '.[analysis]'
+python -m benchmarks.analyze --readme README.md
+```
+
+This reads saved trial reports and writes `final-summary.csv`, `per-trial.csv`,
+and both SVG and PNG versions of `policy-comparison` and
+`matched-queue-depth`. The queue figure uses the two 100 requests/s workload
+shapes at each worker count. The README table updates only when all 120
+configurations have three valid trials. Use `--csv-only` without the
+`--readme` flag to inspect partial results without plotting dependencies.
+
+The summary reports the median and observed range across valid trials, with
+relative paths to the source reports and invalid attempt directories. Empty
+metric fields indicate no usable observations. CPU and resident memory are
+trial medians over process samples within measurement. Worker values sum
+the worker processes at each sample, so worker CPU can exceed 100% and
+worker RSS can include shared pages. Queueing and execution means use
+successful measurement requests, including those completing during drain.
+Execution times are per response and can repeat within one batch.

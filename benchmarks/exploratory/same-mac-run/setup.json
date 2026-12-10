@@ -1,0 +1,27 @@
+{
+  "platform": "macOS-26.4.1-arm64-arm-64bit-Mach-O",
+  "python": "3.13.2",
+  "revision": "170471b8f8a1f6d66254448690b356b386809cee",
+  "seeds": [
+    807,
+    810,
+    855
+  ],
+  "workloads": [
+    [
+      "steady",
+      15
+    ],
+    [
+      "steady",
+      60
+    ],
+    [
+      "bursty",
+      60
+    ]
+  ],
+  "worker_count": 1,
+  "scope": "exploratory loopback",
+  "seed_rule": "First three seeds from 801 with at least 15 ms between the last scheduled send and each phase end in all workloads"
+}
