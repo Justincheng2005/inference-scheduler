@@ -1,0 +1,199 @@
+# Benchmark protocol
+
+This protocol compares individual inference, fixed batching, and adaptive
+batching on the same CPU host using the pretrained ResNet-18 and the CIFAR-10
+test split. Pilot seeds are reserved for calibration. The final matrix uses
+held-out seeds and a shared service configuration except for worker count and
+batch policy. [Issue #7](https://github.com/Justincheng2005/inference-scheduler/issues/7)
+
+## Frozen comparison settings
+
+| Setting | Value |
+| --- | --- |
+| End-to-end p95 limit | 120 ms |
+| Failure-rate limit | 1% of attempted measurement requests |
+| Shared offered rate grid | 15, 25, 35, 45, 60, 75, 90, 100, 125, 150 requests/s |
+| Load generator | One separate host on the same private network for all final trials |
+| Maximum send lag | 50 ms from scheduled to attempted client dispatch, with zero missed sends |
+| Worker counts | 1 and 2 |
+| Shared FIFO capacity | 64 waiting requests |
+| Server request deadline | 500 ms |
+| Client request deadline | 750 ms |
+| Warmup / measurement / drain | 4 s / 12 s / 1 s |
+| Workloads | Steady Poisson and bursty Poisson with 1 s active, 1 s quiet |
+| Paired measurement seeds | 701, 702, 703 |
+
+| Workers | Individual cap | Fixed cap / timeout | Adaptive cap / max wait |
+| --- | ---: | --- | --- |
+| 1 | 1 | 2 / 8 ms | 4 / 3 ms |
+| 2 | 1 | 2 / 8 ms | 4 / 3 ms |
+
+Adaptive arrival and execution smoothing are both 0.2. The reserve is 5 ms.
+For each worker count, rate, and workload, use the same seed for all three
+policies. Rotate the order across the three seeds. Start with individual,
+fixed, adaptive for seed 701, then fixed, adaptive, individual for seed 702,
+and adaptive, individual, fixed for seed 703. Require all three valid trials
+to pass both limits and the queue stability check for a rate to qualify.
+Report the per-trial values and range alongside the median.
+
+## Trial accounting
+
+- Start one Uvicorn process, with one PyTorch compute thread per worker. Give
+  each trial fixed warmup, measurement, and drain windows. The client preloads
+  images and schedules before the trial clock starts.
+- Replay one open-loop schedule per load shape and seed. Warmup uses the
+  bitwise complement of the measurement seed. Burst cycles start with an
+  active interval. The configured rate is the mean over complete cycles.
+- Use the measured requests as the cohort. Throughput is the successful cohort
+  completions during measurement divided by its duration. The mean and
+  nearest-rank p95 span successful responses through drain. The failure rate
+  is the sum of non-success outcomes for attempted requests divided by the
+  number of attempted measurement requests. Count rejections, all timeouts,
+  transport errors, and other HTTP failures. Track missed sends independently.
+- Check scheduled against attempted client dispatch times. A missed send or a
+  failed health check invalidates a trial. A worker exit invalidates the whole
+  trial even if surviving workers are still returning predictions. Save the
+  JSON and server log, and start a fresh service before retrying.
+- The service measures queueing from admission to assignment to a worker and
+  execution from the start of batch processing through prediction. Execution
+  includes decode and preprocessing. The `worker` timing in `Server-Timing`
+  applies to the whole batch and is repeated on each response from that batch.
+  The load generator samples queue depth alongside the API and worker PIDs
+  approximately twice per second. With `--sample-processes`, it also records
+  OS-reported CPU percentage and resident memory (KiB) for each process. For a
+  non-loopback endpoint the service runs `ps` locally and returns the samples
+  to the load generator. Interpret CPU samples using the service host's `ps`
+  averaging behavior.
+- Align samples to warmup, measurement, and drain by subtracting
+  `started_monotonic`. For steady load, divide measurement into thirds. Require
+  the last third's median queue depth to stay within two requests of the first
+  third's median or below it, and at least one reading below half capacity in
+  each third. For bursty load, require at least one sample with queue depth at
+  most two in each quiet interval. Report the highest offered grid rate that
+  satisfies all criteria.
+
+## Reproduce a trial
+
+Install the service on the inference host and the benchmark extra on the load
+generator. Cache the ResNet-18 weights and CIFAR-10 test data before
+benchmarking. Set `SERVICE_IP` on each host to the inference host's address on
+the private benchmark network. Use one Uvicorn process without the request
+access log and keep its output per trial. Start a fresh instance for each
+policy, rate, workload, and seed. Keep other compute-heavy work off both hosts
+and use the same power mode across trials.
+
+```sh
+INFERENCE_BENCHMARK=1 \
+INFERENCE_WORKER_COUNT=1 \
+INFERENCE_QUEUE_CAPACITY=64 \
+INFERENCE_REQUEST_TIMEOUT_SECONDS=0.5 \
+INFERENCE_BATCH_POLICY=fixed \
+INFERENCE_MAX_BATCH_SIZE=1 \
+python -m uvicorn scheduler_service.api:app --host "$SERVICE_IP" \
+  --no-access-log > service.log 2>&1
+```
+
+This starts individual inference. For fixed batching, take the cap and
+`INFERENCE_BATCH_TIMEOUT_SECONDS` from the selected settings. For adaptive
+batching, set `INFERENCE_BATCH_POLICY=adaptive`, the selected cap, and
+`INFERENCE_ADAPTIVE_MAX_WAIT_SECONDS`, `INFERENCE_ADAPTIVE_ARRIVAL_ALPHA`,
+`INFERENCE_ADAPTIVE_EXECUTION_ALPHA`, and `INFERENCE_ADAPTIVE_RESERVE_SECONDS`.
+Clear settings left over from previous trials before starting the service.
+
+After Uvicorn reports startup complete, invoke the client on the load generator.
+For a bursty trial, append `--burst 1 1`. Save the report even if the client
+exits with status 1. Compare service IDs and keep the service log by the JSON.
+
+```sh
+python -m benchmarks.cli --endpoint "http://$SERVICE_IP:8000/predict" \
+  --data-dir /tmp/inference-cifar10 \
+  --seed 701 --rate 15 --warmup-seconds 4 --duration-seconds 12 --drain-seconds 1 \
+  --request-timeout-seconds 0.75 --send-tolerance-seconds 0.05 \
+  --sample-processes > trial.json
+```
+
+## Pilot setup
+
+The pilot used an Apple M2 Pro with 12 cores and 16 GiB of memory, running
+macOS 26.4.1 arm64 and Python 3.13.2. The environment used PyTorch 2.15.0,
+TorchVision 0.29.2, FastAPI 0.166.0, Uvicorn 0.56.0, HTTPX2 2.18.1, and Pillow
+13.0.0. The model and client ran on the same host over loopback.
+
+For each of one and two workers, the sweep used a 15 requests/s steady
+workload, a 100 requests/s steady workload, and a 100 requests/s bursty
+workload with alternating 1 s active and 1 s quiet intervals. The seed was
+71 and windows were 2 s warmup, 4 s measurement, and 1 s drain. Within each
+configuration, the three workloads ran in that order against the same
+service instance. Use a fresh service for each configuration in the sweep.
+
+- Individual inference used a cap of 1.
+- Fixed batching crossed caps of 2 and 4 with timeouts of 2 and 8 ms.
+- Adaptive batching tried cap and wait pairs of 4 and 3 ms, 8 and 8 ms, and
+  8 and 15 ms, all with arrival and execution smoothing of 0.2 and a 5 ms
+  handoff reserve.
+
+The pilot used a queue capacity of 64, server deadline of 500 ms, client
+deadline of 750 ms, and an initial send tolerance of 25 ms.
+
+## Pilot observations
+
+The [48-trial sweep](benchmark-pilot.csv) records measurement results for all
+configurations. `offered` includes scheduled misses. `drain` counts measurement
+requests classified after the cutoff. The timing medians use successful
+responses received during measurement. Use rows with missed sends to diagnose
+client lag.
+
+The 120 ms p95 limit leaves headroom above the observed low-rate p95 of up to
+87 ms and excludes the 300–500 ms values seen with saturated queues. All
+low-rate trials recorded zero request failures, so the shared 1% limit allows
+occasional failures while excluding sustained shedding.
+
+The fixed cap of 2 with an 8 ms timeout recorded the highest rate of
+successful completions in both stressed one-worker runs among fixed choices.
+At two workers it had the lowest valid low-rate p95 (46.16 ms), and returned
+407 of 407 requests at the higher steady rate (98.25 within-window
+completions/s). The larger caps performed worse on that steady workload. Some
+two-worker fixed burst trials had missed sends under the initial tolerance,
+so the fixed selection uses the valid steady readings and the one-worker
+sweep. The adaptive cap of 4 with a 3 ms wait gave the most within-window
+completions across the two stressed one-worker runs among adaptive
+choices. With two workers, it matched the highest adaptive throughput on the
+steady workload and had lower p95 on the valid low- and high-rate steady
+trials than the cap of 8. Its three workloads had zero send misses.
+
+The one-worker individual trial at 100 requests/s completed 59 of its 86
+successful requests during measurement (14.75/s). Drain classified 27 further
+successes and 5 server timeouts. It recorded median queueing of 476.42 ms and
+median worker execution of 15.92 ms for in-window successes. Measurement
+samples captured 4.6–6.2% CPU and 37,536–48,288 KiB RSS for the API, and
+109.8–116.7% CPU and 258,944–371,680 KiB RSS for the worker. A separate replay
+check with a request held past the drain cutoff classified it as
+`drain_timeout`.
+
+In the fault trial, a SIGKILL during a 35 requests/s replay with two workers
+produced one 503 from the affected worker and 156 successful responses.
+The report retained `Inference worker 0 exited unexpectedly` and the pipe
+diagnostic, and the service log retained the traceback. The next trial against
+that instance was refused before sending. Restarting the service restored
+157 of 157 successful requests on the same replay.
+
+At 150 requests/s with seed 72 and the longer trial windows, 2,339 sends were
+scheduled per workload including warmup. The individual policy, fixed
+cap 4 with a 2 ms timeout, and adaptive cap 4 with a 3 ms wait each covered both
+load shapes with zero missed sends and a worst observed lag of 43.07 ms. The
+adaptive cap 8 with an 8 ms wait missed 33 sends in the burst trial at 50 ms
+tolerance, with a worst lag of 148.74 ms. The same configuration had already
+missed 36 sends in the shorter 100 requests/s burst run. At 150 requests/s,
+these probes were past saturation, with p95 above 475 ms and substantial
+timeouts and rejections.
+
+The selected fixed cap of 2 with an 8 ms timeout also missed 15 sends in the
+150 requests/s burst trial on loopback. The maximum lag was 60.29 ms and the
+CLI exited with status 1. This run exercised the service-side sampling path,
+which returned 35 complete readings for the API and both workers.
+
+The repeated loopback stalls justify a dedicated load generator for every
+final policy. Keep the 50 ms tolerance to detect those stalls. Before using
+the held-out seeds, qualify the separate generator with seed 72 at the top
+grid rate in both shapes and verify zero missed sends and complete process
+samples. Retain the same generator for the entire final matrix.

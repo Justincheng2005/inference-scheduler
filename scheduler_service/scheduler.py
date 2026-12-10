@@ -71,6 +71,7 @@ class _Request:
 class _PendingResponse:
     loop: asyncio.AbstractEventLoop
     future: asyncio.Future[str | None]
+    timings: dict[str, float] | None = None
 
 
 @dataclass
@@ -79,6 +80,7 @@ class _WorkerSlot:
     index: int
     alive: bool = True
     batch: tuple[_Request, ...] = ()
+    failure: str | None = None
 
 
 class InferenceScheduler:
@@ -142,7 +144,17 @@ class InferenceScheduler:
         for thread in self._threads:
             thread.start()
 
-    async def predict(self, image: bytes) -> str | None:
+    def benchmark_status(self) -> tuple[int, list[str]]:
+        with self._condition:
+            return len(self._queue), [
+                diagnostic
+                for slot in self._slots
+                if (diagnostic := slot.failure or slot.worker.exit_diagnostic()) is not None
+            ]
+
+    async def predict(
+        self, image: bytes, *, timings: dict[str, float] | None = None
+    ) -> str | None:
         loop = asyncio.get_running_loop()
         future: asyncio.Future[str | None] = loop.create_future()
         with self._condition:
@@ -158,7 +170,7 @@ class InferenceScheduler:
             request = _Request(
                 next(self._request_ids), image, now, now + self._request_timeout_seconds
             )
-            self._pending[request.request_id] = _PendingResponse(loop, future)
+            self._pending[request.request_id] = _PendingResponse(loop, future, timings)
             self._queue.append(request)
             if self._adaptive is not None:
                 self._adaptive.record_arrival(now)
@@ -199,7 +211,7 @@ class InferenceScheduler:
                             slot.index,
                             diagnostic,
                         )
-                        self._worker_failed(slot)
+                        self._worker_failed(slot, diagnostic)
                         return
                     now = monotonic()
                     self._dispatch(now)
@@ -228,7 +240,7 @@ class InferenceScheduler:
             batch = tuple((request.request_id, request.image) for request in active)
             try:
                 execution_seconds = None
-                if self._adaptive is not None and isinstance(slot.worker, TimedWorker):
+                if isinstance(slot.worker, TimedWorker):
                     execution = slot.worker.predict_timed_batch(batch)
                     results = execution.results
                     execution_seconds = execution.execution_seconds
@@ -244,13 +256,16 @@ class InferenceScheduler:
                     logger.exception(diagnostic)
                     for request in active:
                         self._finish(request, error=WorkerUnavailable(diagnostic))
-                    self._worker_failed(slot)
+                    self._worker_failed(slot, diagnostic)
                 return
 
             with self._condition:
                 if self._closing:
                     return
                 for request in active:
+                    pending = self._pending.get(request.request_id)
+                    if pending and pending.timings is not None and execution_seconds is not None:
+                        pending.timings["worker"] = execution_seconds
                     self._finish(request, label=results[request.request_id])
                 # Decode failures reduce the number of images in the forward pass.
                 if (
@@ -272,6 +287,10 @@ class InferenceScheduler:
             if slot.alive and not slot.batch:
                 size = min(len(self._queue), self._max_batch_size)
                 slot.batch = tuple(self._queue.popleft() for _ in range(size))
+                for request in slot.batch:
+                    timings = self._pending[request.request_id].timings
+                    if timings is not None:
+                        timings["queue"] = now - request.enqueued_at
                 self._condition.notify_all()
 
     def _batch_ready_at(self, now: float) -> float:
@@ -289,8 +308,9 @@ class InferenceScheduler:
         while self._queue and self._queue[0].deadline <= now:
             self._finish(self._queue.popleft())
 
-    def _worker_failed(self, failed_slot: _WorkerSlot) -> None:
+    def _worker_failed(self, failed_slot: _WorkerSlot, diagnostic: str) -> None:
         failed_slot.alive = False
+        failed_slot.failure = diagnostic
         failed_slot.batch = ()
         if any(slot.alive for slot in self._slots):
             return

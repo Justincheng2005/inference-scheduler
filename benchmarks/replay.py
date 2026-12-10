@@ -11,7 +11,7 @@ import httpx2
 
 Outcome = Literal[
     "success", "missed", "rejected", "server_unavailable", "server_timeout",
-    "client_timeout", "http_error", "transport_error",
+    "client_timeout", "http_error", "transport_error", "drain_timeout",
 ]
 
 
@@ -36,6 +36,8 @@ class SendResult:
     outcome: Outcome
     status_code: int | None = None
     error: str | None = None
+    attempted_at_seconds: float | None = None
+    server_timing: str | None = None
 
 
 @dataclass(frozen=True)
@@ -47,6 +49,9 @@ class ReplayReport:
     successful_completions_per_second: float
     mean_latency_seconds: float | None
     p95_latency_seconds: float | None
+    started_monotonic: float
+    warmup_sends: list[SendResult]
+    drain_outcomes: dict[str, int]
 
 
 def plan_sends(
@@ -111,31 +116,48 @@ async def replay(
     duration_seconds: float,
     request_timeout_seconds: float,
     send_tolerance_seconds: float | None = None,
+    warmup_seconds: float = 0,
+    drain_seconds: float | None = None,
 ) -> ReplayReport:
-    """Replay a precomputed schedule and drain in-flight requests to their deadlines."""
+    """Replay offsets from trial start, with measurement immediately after warmup."""
     clock = asyncio.get_running_loop().time
     start = clock()
+    measurement_end = warmup_seconds + duration_seconds
+    drain_end = None if drain_seconds is None else start + measurement_end + drain_seconds
 
     async def send(entry: ScheduledSend) -> SendResult:
         scheduled_at = entry.scheduled_at_seconds
         image_index = entry.image_index
         image = images[image_index]
         sent_at = clock() - start
-        if sent_at >= duration_seconds or (
+        send_window_end = warmup_seconds if scheduled_at < warmup_seconds else measurement_end
+        if sent_at >= send_window_end or (
             send_tolerance_seconds is not None
             and sent_at - scheduled_at > send_tolerance_seconds
         ):
-            return SendResult(scheduled_at, image_index, None, None, "missed")
+            return SendResult(
+                scheduled_at, image_index, None, None, "missed",
+                attempted_at_seconds=sent_at,
+            )
 
         status_code = None
         error = None
+        server_timing = None
         outcome: Outcome
+        deadline = start + sent_at + request_timeout_seconds
+        drain_limited = drain_end is not None and drain_end <= deadline
+        if drain_end is not None:
+            deadline = min(deadline, drain_end)
         try:
-            async with asyncio.timeout(request_timeout_seconds):
+            async with asyncio.timeout_at(deadline):
                 response = await client.post(
                     endpoint, content=image, headers={"Content-Type": "image/png"}
                 )
-        except (TimeoutError, httpx2.TimeoutException) as exc:
+        except TimeoutError:
+            completed_at = clock() - start
+            outcome = "drain_timeout" if drain_limited else "client_timeout"
+            error = "Drain ended" if drain_limited else "Client request deadline exceeded"
+        except httpx2.TimeoutException as exc:
             completed_at = clock() - start
             outcome = "client_timeout"
             error = str(exc) or "Client request deadline exceeded"
@@ -146,6 +168,7 @@ async def replay(
         else:
             completed_at = clock() - start
             status_code = response.status_code
+            server_timing = response.headers.get("Server-Timing")
             if response.is_success:
                 outcome = "success"
             elif status_code == 503:
@@ -159,7 +182,7 @@ async def replay(
 
         return SendResult(
             scheduled_at, image_index, sent_at, completed_at, outcome,
-            status_code, error,
+            status_code, error, sent_at, server_timing,
         )
 
     tasks: list[asyncio.Task[SendResult]] = []
@@ -168,12 +191,20 @@ async def replay(
             await asyncio.sleep(max(0, start + entry.scheduled_at_seconds - clock()))
             tasks.append(group.create_task(send(entry)))
 
-    sends = [task.result() for task in tasks]
+    if drain_end is not None:
+        await asyncio.sleep(max(0, drain_end - clock()))
+
+    results = [task.result() for task in tasks]
+    warmup_sends = [result for result in results if result.scheduled_at_seconds < warmup_seconds]
+    sends = [result for result in results if result.scheduled_at_seconds >= warmup_seconds]
     failures: Counter[str] = Counter()
+    drain_outcomes: Counter[str] = Counter()
     missed = 0
     completed_in_window = 0
     latencies = []
     for result in sends:
+        if result.completed_at_seconds is not None and result.completed_at_seconds >= measurement_end:
+            drain_outcomes[result.outcome] += 1
         if result.outcome == "missed":
             missed += 1
         elif result.outcome != "success":
@@ -182,7 +213,7 @@ async def replay(
             assert result.sent_at_seconds is not None
             assert result.completed_at_seconds is not None
             latencies.append(result.completed_at_seconds - result.sent_at_seconds)
-            if result.completed_at_seconds < duration_seconds:
+            if result.completed_at_seconds < measurement_end:
                 completed_in_window += 1
     latencies.sort()
     return ReplayReport(
@@ -195,4 +226,7 @@ async def replay(
         p95_latency_seconds=latencies[ceil(0.95 * len(latencies)) - 1]
         if latencies
         else None,
+        started_monotonic=start,
+        warmup_sends=warmup_sends,
+        drain_outcomes=dict(drain_outcomes),
     )
