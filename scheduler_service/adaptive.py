@@ -50,13 +50,17 @@ class AdaptiveBatching:
             or self._last_arrival is None
         ):
             return now
-        current = self._execution.get(size)
-        larger = self._execution.get(candidate)
-        if current is None or larger is None or larger / candidate >= current / size:
+        current_execution_seconds = self._execution.get(size)
+        candidate_execution_seconds = self._execution.get(candidate)
+        if (
+            current_execution_seconds is None
+            or candidate_execution_seconds is None
+            or candidate_execution_seconds / candidate >= current_execution_seconds / size
+        ):
             return now
 
         fill_at = self._last_arrival + (candidate - size) * self._arrival_interval
-        if fill_at + larger + self._settings.reserve_seconds > deadline:
+        if fill_at + candidate_execution_seconds + self._settings.reserve_seconds > deadline:
             return now
         return max(now, min(fill_at, enqueued_at + self._settings.max_wait_seconds))
 

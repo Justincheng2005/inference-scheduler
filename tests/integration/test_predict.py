@@ -256,16 +256,26 @@ def test_startup_uses_configured_worker_timeout(monkeypatch: pytest.MonkeyPatch)
             pytest.fail("Startup completed without a readiness message")
 
 
-def _worker_sending_empty_message(connection: Connection) -> None:
-    with connection:
-        connection.send_bytes(b"")
-
-
-def test_startup_rejects_invalid_readiness_message(
-    monkeypatch: pytest.MonkeyPatch,
+def _worker_sending_incomplete_readiness(
+    connection: Connection, *, warmup_batch_sizes: tuple[int, ...] = ()
 ) -> None:
-    monkeypatch.setattr(worker_module, "_serve", _worker_sending_empty_message)
+    with connection:
+        if warmup_batch_sizes:
+            # The old adaptive handshake started with this marker and then waited
+            # for samples on a separate receive.
+            connection.send_bytes(b"ready")
+            connection.poll(2)
+        else:
+            connection.send_bytes(b"")
+
+
+@pytest.mark.parametrize("batch_policy", ["fixed", "adaptive"])
+def test_startup_rejects_invalid_readiness_message(
+    monkeypatch: pytest.MonkeyPatch, batch_policy: str
+) -> None:
+    monkeypatch.setenv("INFERENCE_BATCH_POLICY", batch_policy)
+    monkeypatch.setattr(worker_module, "_serve", _worker_sending_incomplete_readiness)
 
     with pytest.raises(RuntimeError, match="invalid readiness message"):
         with TestClient(app):
-            pytest.fail("Startup accepted an empty readiness message")
+            pytest.fail("Startup accepted an incomplete readiness message")

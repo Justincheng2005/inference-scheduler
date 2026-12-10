@@ -21,6 +21,12 @@ type Batch = tuple[tuple[int, bytes], ...]
 type BatchResults = dict[int, str | None]
 
 
+@dataclass(frozen=True)
+class BatchExecution:
+    results: BatchResults
+    execution_seconds: float
+
+
 class Worker(Protocol):
     def predict_batch(self, batch: Batch) -> BatchResults: ...
 
@@ -34,8 +40,7 @@ class TimedWorker(Worker, Protocol):
     @property
     def warmup_execution_seconds(self) -> Mapping[int, float]: ...
 
-    @property
-    def last_execution_seconds(self) -> float: ...
+    def predict_timed_batch(self, batch: Batch) -> BatchExecution: ...
 
 
 class QueueFullError(Exception):
@@ -222,7 +227,13 @@ class InferenceScheduler:
 
             batch = tuple((request.request_id, request.image) for request in active)
             try:
-                results = slot.worker.predict_batch(batch)
+                execution_seconds = None
+                if self._adaptive is not None and isinstance(slot.worker, TimedWorker):
+                    execution = slot.worker.predict_timed_batch(batch)
+                    results = execution.results
+                    execution_seconds = execution.execution_seconds
+                else:
+                    results = slot.worker.predict_batch(batch)
                 if results.keys() != {request_id for request_id, _ in batch}:
                     raise RuntimeError("Worker returned results for mismatched request IDs")
             except Exception as error:
@@ -244,12 +255,10 @@ class InferenceScheduler:
                 # Decode failures reduce the number of images in the forward pass.
                 if (
                     self._adaptive is not None
-                    and isinstance(slot.worker, TimedWorker)
+                    and execution_seconds is not None
                     and all(label is not None for label in results.values())
                 ):
-                    self._adaptive.record_execution(
-                        len(batch), slot.worker.last_execution_seconds
-                    )
+                    self._adaptive.record_execution(len(batch), execution_seconds)
                 slot.batch = ()
                 self._dispatch(monotonic())
 

@@ -4,7 +4,7 @@ import pytest
 
 from scheduler_service import scheduler as scheduler_module
 from scheduler_service.config import AdaptiveSettings
-from scheduler_service.scheduler import Batch, BatchResults, InferenceScheduler
+from scheduler_service.scheduler import Batch, BatchExecution, InferenceScheduler
 from tests.controlled_worker import ControlledWorker
 
 
@@ -14,18 +14,15 @@ class TimedWorker(ControlledWorker):
     ) -> None:
         super().__init__(blocked_image=blocked_image)
         self.warmup_execution_seconds = warmup
-        self.last_execution_seconds = 0.2
 
-    def predict_batch(self, batch: Batch) -> BatchResults:
+    def predict_timed_batch(self, batch: Batch) -> BatchExecution:
         results = super().predict_batch(batch)
         if any(image == b"invalid" for _, image in batch):
-            self.last_execution_seconds = 0.01
             for request_id, image in batch:
                 if image == b"invalid":
                     results[request_id] = None
-        else:
-            self.last_execution_seconds = 0.2
-        return results
+            return BatchExecution(results, 0.01)
+        return BatchExecution(results, 0.2)
 
 
 @pytest.mark.parametrize("seed", [b"valid", b"invalid"])
