@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 
 import httpx2
 
-from scheduler_service.process_samples import ProcessSample, sample_processes
+from scheduler_service.process_samples import BenchmarkStatus, ProcessSample, sample_processes
 
 from .replay import ReplayReport
 
@@ -12,6 +12,7 @@ from .replay import ReplayReport
 @dataclass
 class TrialSample:
     monotonic_seconds: float
+    status_received_monotonic_seconds: float | None = None
     service_id: str | None = None
     api_pid: int | None = None
     worker_pids: list[int] = field(default_factory=list)
@@ -52,21 +53,21 @@ async def monitor_trial(
         samples.append(reading)
         try:
             response = await client.get(status_url, timeout=2)
+            reading.status_received_monotonic_seconds = clock()
             response.raise_for_status()
-            status = response.json()
-            reading.service_id = status["service_id"]
-            api_pid = int(status["api_pid"])
-            reading.api_pid = api_pid
-            reading.worker_pids = status["worker_pids"]
-            reading.queue_depth = status["queue_depth"]
-            reading.worker_failures = status["worker_failures"]
+            status = BenchmarkStatus.model_validate(response.json())
+            reading.service_id = status.service_id
+            reading.api_pid = status.api_pid
+            reading.worker_pids = status.worker_pids
+            reading.queue_depth = status.queue_depth
+            reading.worker_failures = status.worker_failures
             if local_processes:
-                reading.processes = await sample_processes([api_pid, *reading.worker_pids])
+                reading.processes = await sample_processes([status.api_pid, *status.worker_pids])
             elif server_processes:
-                if "process_error" in status:
-                    raise ValueError(status["process_error"])
-                reading.processes = [ProcessSample(**row) for row in status["processes"]]
-        except (httpx2.HTTPError, OSError, KeyError, TypeError, ValueError) as error:
+                if status.processes is None:
+                    raise ValueError(status.process_error or "Service did not return process samples")
+                reading.processes = status.processes
+        except (httpx2.HTTPError, OSError, ValueError) as error:
             reading.error = f"Benchmark sampling failed: {error}"
 
     await sample()

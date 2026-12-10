@@ -116,8 +116,8 @@ The report keeps warmup records separate. Measurement throughput counts
 successful completions for measurement requests received before measurement
 ends. Latency and failures for those requests include outcomes resolved in
 drain. Requests still pending at the drain cutoff are classified as
-`drain_timeout`. Scheduled and attempted offsets share the trial-start clock.
-Use the attempted offset to diagnose a missed send.
+`drain_timeout`. Scheduled, attempted, and transport send offsets share the
+trial-start clock. Use the attempted offset to diagnose a missed send.
 
 Keep the JSON and service log if a worker exits. A monitored replay reports
 the diagnostic, exits with status 1, and refuses to send new traffic to the

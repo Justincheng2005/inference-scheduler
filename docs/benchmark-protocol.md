@@ -14,14 +14,14 @@ batch policy. [Issue #7](https://github.com/Justincheng2005/inference-scheduler/
 | Failure-rate limit | 1% of attempted measurement requests |
 | Shared offered rate grid | 15, 25, 35, 45, 60, 75, 90, 100, 125, 150 requests/s |
 | Load generator | One separate host on the same private network for all final trials |
-| Maximum send lag | 50 ms from scheduled to attempted client dispatch, with zero missed sends |
+| Maximum send lag | 50 ms from scheduled send to transport header write, with zero missed sends |
 | Worker counts | 1 and 2 |
 | Shared FIFO capacity | 64 waiting requests |
 | Server request deadline | 500 ms |
 | Client request deadline | 750 ms |
 | Warmup / measurement / drain | 4 s / 12 s / 1 s |
 | Workloads | Steady Poisson and bursty Poisson with 1 s active, 1 s quiet |
-| Paired measurement seeds | 701, 702, 703 |
+| Paired measurement seeds | 701, 719, 743 |
 
 | Workers | Individual cap | Fixed cap / timeout | Adaptive cap / max wait |
 | --- | ---: | --- | --- |
@@ -31,8 +31,8 @@ batch policy. [Issue #7](https://github.com/Justincheng2005/inference-scheduler/
 Adaptive arrival and execution smoothing are both 0.2. The reserve is 5 ms.
 For each worker count, rate, and workload, use the same seed for all three
 policies. Rotate the order across the three seeds. Start with individual,
-fixed, adaptive for seed 701, then fixed, adaptive, individual for seed 702,
-and adaptive, individual, fixed for seed 703. Require all three valid trials
+fixed, adaptive for seed 701, then fixed, adaptive, individual for seed 719,
+and adaptive, individual, fixed for seed 743. Require all three valid trials
 to pass both limits and the queue stability check for a rate to qualify.
 Report the per-trial values and range alongside the median.
 
@@ -50,8 +50,10 @@ Report the per-trial values and range alongside the median.
   is the sum of non-success outcomes for attempted requests divided by the
   number of attempted measurement requests. Count rejections, all timeouts,
   transport errors, and other HTTP failures. Track missed sends independently.
-- Check scheduled against attempted client dispatch times. A missed send or a
-  failed health check invalidates a trial. A worker exit invalidates the whole
+- Compare scheduled sends to both client submission and HTTP header write
+  completion. The latter includes connection setup and any client-side wait
+  before the write. Late or missing writes, missed sends, and failed health
+  checks invalidate a trial. A worker exit invalidates the whole
   trial even if surviving workers are still returning predictions. Save the
   JSON and server log, and start a fresh service before retrying.
 - The service measures queueing from admission to assignment to a worker and
@@ -64,8 +66,10 @@ Report the per-trial values and range alongside the median.
   non-loopback endpoint the service runs `ps` locally and returns the samples
   to the load generator. Interpret CPU samples using the service host's `ps`
   averaging behavior.
-- Align samples to warmup, measurement, and drain by subtracting
-  `started_monotonic`. For steady load, divide measurement into thirds. Require
+- Align samples to the trial by subtracting `started_monotonic` from
+  `monotonic_seconds` and `status_received_monotonic_seconds`. Use a queue
+  reading only if that entire request interval falls within the segment being
+  evaluated. For steady load, divide measurement into thirds. Require
   the last third's median queue depth to stay within two requests of the first
   third's median or below it, and at least one reading below half capacity in
   each third. For bursty load, require at least one sample with queue depth at
@@ -141,7 +145,9 @@ The [48-trial sweep](benchmark-pilot.csv) records measurement results for all
 configurations. `offered` includes scheduled misses. `drain` counts measurement
 requests classified after the cutoff. The timing medians use successful
 responses received during measurement. Use rows with missed sends to diagnose
-client lag.
+client lag. The initial pilot recorded latency and send lag at client
+submission. The final replay also records HTTP transport writes and uses
+them to check send tolerance and calculate end-to-end latency.
 
 The 120 ms p95 limit leaves headroom above the observed low-rate p95 of up to
 87 ms and excludes the 300–500 ms values seen with saturated queues. All
@@ -190,7 +196,10 @@ timeouts and rejections.
 The selected fixed cap of 2 with an 8 ms timeout also missed 15 sends in the
 150 requests/s burst trial on loopback. The maximum lag was 60.29 ms and the
 CLI exited with status 1. This run exercised the service-side sampling path,
-which returned 35 complete readings for the API and both workers.
+which returned 35 complete readings for the API and both workers. A repeat
+with transport tracing captured all 2,339 writes and 34 complete process
+readings. The maximum transport lag was 25.89 ms, while the longest time from
+submission to the write was 18.58 ms. Lag varied across runs on the same host.
 
 The repeated loopback stalls justify a dedicated load generator for every
 final policy. Keep the 50 ms tolerance to detect those stalls. Before using

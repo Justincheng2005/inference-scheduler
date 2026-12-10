@@ -1,12 +1,24 @@
 import asyncio
 from dataclasses import dataclass
 
+from pydantic import BaseModel
+
 
 @dataclass(frozen=True)
 class ProcessSample:
     pid: int
     cpu_percent: float
     rss_kib: int
+
+
+class BenchmarkStatus(BaseModel):
+    service_id: str
+    api_pid: int
+    worker_pids: list[int]
+    queue_depth: int
+    worker_failures: list[str]
+    processes: list[ProcessSample] | None = None
+    process_error: str | None = None
 
 
 async def sample_processes(pids: list[int]) -> list[ProcessSample]:

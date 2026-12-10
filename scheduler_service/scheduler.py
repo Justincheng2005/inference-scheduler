@@ -59,19 +59,25 @@ logger = getLogger(__name__)
 _IDLE_EXIT_CHECK_SECONDS = 0.1
 
 
+@dataclass
+class PredictionTimings:
+    queue_seconds: float | None = None
+    worker_seconds: float | None = None
+
+
 @dataclass(frozen=True)
 class _Request:
     request_id: int
     image: bytes
     enqueued_at: float
     deadline: float
+    timings: PredictionTimings | None = None
 
 
 @dataclass
 class _PendingResponse:
     loop: asyncio.AbstractEventLoop
     future: asyncio.Future[str | None]
-    timings: dict[str, float] | None = None
 
 
 @dataclass
@@ -153,7 +159,7 @@ class InferenceScheduler:
             ]
 
     async def predict(
-        self, image: bytes, *, timings: dict[str, float] | None = None
+        self, image: bytes, *, timings: PredictionTimings | None = None
     ) -> str | None:
         loop = asyncio.get_running_loop()
         future: asyncio.Future[str | None] = loop.create_future()
@@ -168,9 +174,10 @@ class InferenceScheduler:
             if len(self._queue) >= self._queue_capacity:
                 raise QueueFullError("Inference queue is full")
             request = _Request(
-                next(self._request_ids), image, now, now + self._request_timeout_seconds
+                next(self._request_ids), image, now, now + self._request_timeout_seconds,
+                timings,
             )
-            self._pending[request.request_id] = _PendingResponse(loop, future, timings)
+            self._pending[request.request_id] = _PendingResponse(loop, future)
             self._queue.append(request)
             if self._adaptive is not None:
                 self._adaptive.record_arrival(now)
@@ -263,9 +270,8 @@ class InferenceScheduler:
                 if self._closing:
                     return
                 for request in active:
-                    pending = self._pending.get(request.request_id)
-                    if pending and pending.timings is not None and execution_seconds is not None:
-                        pending.timings["worker"] = execution_seconds
+                    if request.timings is not None:
+                        request.timings.worker_seconds = execution_seconds
                     self._finish(request, label=results[request.request_id])
                 # Decode failures reduce the number of images in the forward pass.
                 if (
@@ -288,9 +294,8 @@ class InferenceScheduler:
                 size = min(len(self._queue), self._max_batch_size)
                 slot.batch = tuple(self._queue.popleft() for _ in range(size))
                 for request in slot.batch:
-                    timings = self._pending[request.request_id].timings
-                    if timings is not None:
-                        timings["queue"] = now - request.enqueued_at
+                    if request.timings is not None:
+                        request.timings.queue_seconds = now - request.enqueued_at
                 self._condition.notify_all()
 
     def _batch_ready_at(self, now: float) -> float:

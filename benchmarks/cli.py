@@ -72,6 +72,7 @@ async def run(args: argparse.Namespace) -> tuple[ReplayReport | None, list[Trial
                 send_tolerance_seconds=args.send_tolerance_seconds,
                 warmup_seconds=args.warmup_seconds,
                 drain_seconds=args.drain_seconds,
+                measure_transport=True,
             )
 
         samples: list[TrialSample] = []
@@ -130,6 +131,24 @@ def main() -> None:
             reasons.append(
                 f"Missed sends: {warmup_missed} during warmup, {report.missed} during measurement"
             )
+        late_writes = 0
+        missing_writes = 0
+        for send in [*report.warmup_sends, *report.sends]:
+            if send.outcome == "missed":
+                continue
+            if send.sent_at_seconds is None:
+                missing_writes += 1
+                continue
+            phase_end = args.warmup_seconds
+            if send.scheduled_at_seconds >= phase_end:
+                phase_end += args.duration_seconds
+            if send.sent_at_seconds >= phase_end or (
+                args.send_tolerance_seconds is not None
+                and send.sent_at_seconds - send.scheduled_at_seconds > args.send_tolerance_seconds
+            ):
+                late_writes += 1
+        if late_writes or missing_writes:
+            reasons.append(f"Unverified sends: {late_writes} late writes, {missing_writes} missing writes")
     print(json.dumps({
         "config": config, **(asdict(report) if report else {}),
         "samples": [asdict(sample) for sample in samples], "invalid_reasons": reasons,

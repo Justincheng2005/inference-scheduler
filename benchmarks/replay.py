@@ -118,6 +118,7 @@ async def replay(
     send_tolerance_seconds: float | None = None,
     warmup_seconds: float = 0,
     drain_seconds: float | None = None,
+    measure_transport: bool = False,
 ) -> ReplayReport:
     """Replay offsets from trial start, with measurement immediately after warmup."""
     clock = asyncio.get_running_loop().time
@@ -129,29 +130,37 @@ async def replay(
         scheduled_at = entry.scheduled_at_seconds
         image_index = entry.image_index
         image = images[image_index]
-        sent_at = clock() - start
+        attempted_at = clock() - start
         send_window_end = warmup_seconds if scheduled_at < warmup_seconds else measurement_end
-        if sent_at >= send_window_end or (
+        if attempted_at >= send_window_end or (
             send_tolerance_seconds is not None
-            and sent_at - scheduled_at > send_tolerance_seconds
+            and attempted_at - scheduled_at > send_tolerance_seconds
         ):
             return SendResult(
                 scheduled_at, image_index, None, None, "missed",
-                attempted_at_seconds=sent_at,
+                attempted_at_seconds=attempted_at,
             )
+
+        sent_at: float | None = None if measure_transport else attempted_at
+
+        async def trace(event: str, _info: object) -> None:
+            nonlocal sent_at
+            if event.endswith(".send_request_headers.complete") and sent_at is None:
+                sent_at = clock() - start
 
         status_code = None
         error = None
         server_timing = None
         outcome: Outcome
-        deadline = start + sent_at + request_timeout_seconds
+        deadline = start + attempted_at + request_timeout_seconds
         drain_limited = drain_end is not None and drain_end <= deadline
         if drain_end is not None:
             deadline = min(deadline, drain_end)
         try:
             async with asyncio.timeout_at(deadline):
                 response = await client.post(
-                    endpoint, content=image, headers={"Content-Type": "image/png"}
+                    endpoint, content=image, headers={"Content-Type": "image/png"},
+                    extensions={"trace": trace} if measure_transport else None,
                 )
         except TimeoutError:
             completed_at = clock() - start
@@ -180,9 +189,16 @@ async def replay(
             if outcome != "success":
                 error = response.text
 
+        if completed_at >= deadline - start:
+            # The transport may finish before a delayed event-loop timer runs.
+            outcome = "drain_timeout" if drain_limited else "client_timeout"
+            status_code = None
+            server_timing = None
+            error = "Drain ended" if drain_limited else "Client request deadline exceeded"
+
         return SendResult(
             scheduled_at, image_index, sent_at, completed_at, outcome,
-            status_code, error, sent_at, server_timing,
+            status_code, error, attempted_at, server_timing,
         )
 
     tasks: list[asyncio.Task[SendResult]] = []
@@ -210,9 +226,12 @@ async def replay(
         elif result.outcome != "success":
             failures[result.outcome] += 1
         else:
-            assert result.sent_at_seconds is not None
+            latency_start = result.sent_at_seconds
+            if latency_start is None:
+                latency_start = result.attempted_at_seconds
+            assert latency_start is not None
             assert result.completed_at_seconds is not None
-            latencies.append(result.completed_at_seconds - result.sent_at_seconds)
+            latencies.append(result.completed_at_seconds - latency_start)
             if result.completed_at_seconds < measurement_end:
                 completed_in_window += 1
     latencies.sort()
