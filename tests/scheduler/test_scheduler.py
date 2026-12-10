@@ -75,7 +75,7 @@ def test_partial_batch_timeout_uses_the_oldest_original_enqueue_time(
     asyncio.run(run())
 
 
-def test_expired_partial_batch_dispatches_when_a_busy_worker_finishes(
+def test_partial_batch_dispatches_after_timeout_when_a_busy_worker_finishes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     now = 100.0

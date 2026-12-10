@@ -10,7 +10,9 @@ from time import monotonic
 from typing import Protocol
 
 from .config import DEFAULT_BATCH_TIMEOUT_SECONDS, DEFAULT_MAX_BATCH_SIZE
-from .worker import Batch, BatchResults
+
+type Batch = tuple[tuple[int, bytes], ...]
+type BatchResults = dict[int, str | None]
 
 
 class Worker(Protocol):

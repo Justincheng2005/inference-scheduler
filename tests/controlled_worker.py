@@ -1,6 +1,6 @@
 from threading import Event
 
-from scheduler_service.worker import Batch, BatchResults
+from scheduler_service.scheduler import Batch, BatchResults
 
 
 class ControlledWorker:

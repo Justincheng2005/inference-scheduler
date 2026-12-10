@@ -4,11 +4,9 @@ from multiprocessing.connection import Connection
 from threading import Lock
 
 from .config import DEFAULT_STARTUP_TIMEOUT_SECONDS
+from .scheduler import Batch, BatchResults
 
 _READY = b"ready"
-
-type Batch = tuple[tuple[int, bytes], ...]
-type BatchResults = dict[int, str | None]
 
 
 def _serve(connection: Connection) -> None:
@@ -38,7 +36,13 @@ def _serve(connection: Connection) -> None:
                 try:
                     with Image.open(BytesIO(encoded_image)) as image:
                         rgb_image = image.convert("RGB")
-                except (OSError, ValueError, Image.DecompressionBombError):
+                except (
+                    OSError,
+                    ValueError,
+                    EOFError,
+                    SyntaxError,
+                    Image.DecompressionBombError,
+                ):
                     results[request_id] = None
                     continue
                 valid_ids.append(request_id)
